@@ -6,6 +6,7 @@ pub mod cursor;
 pub mod custom;
 pub mod discovery;
 pub mod grok;
+pub mod models;
 pub mod opencode;
 pub mod pi;
 

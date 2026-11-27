@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+use crate::adapters::models::{ModelOption, fetch_models_for_agent};
 use crate::adapters::{AdapterRegistry, RunningTurn, TurnRequest};
 use crate::config::Config;
 use crate::core::event::{AgentEvent, PermissionMode};
@@ -29,6 +30,13 @@ pub enum Overlay {
     AgentPicker {
         selected: usize,
     },
+    ModelPicker {
+        agent_id: String,
+        query: String,
+        models: Vec<ModelOption>,
+        loading: bool,
+        selected: usize,
+    },
     SessionPicker {
         sessions: Vec<SessionSummary>,
         selected: usize,
@@ -47,6 +55,10 @@ pub enum BgMessage {
     },
     WorktreeError(String),
     FilesIndexed(Vec<String>),
+    ModelsLoaded {
+        agent_id: String,
+        models: Vec<ModelOption>,
+    },
 }
 
 pub struct SessionTab {
@@ -78,7 +90,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/agent <id>",
         "Switch active agent (claude, codex, cursor, grok, agy, opencode, pi)",
     ),
-    ("/model <name>", "Set model override for current session"),
+    ("/model [name]", "Pick or set model for the active agent"),
     ("/new [agent]", "Open a new concurrent session tab"),
     (
         "/handoff <agent>",
@@ -117,6 +129,7 @@ pub struct App {
     pub completions: Vec<String>,
     pub completion_idx: usize,
     pub workspace_files: Vec<String>,
+    pub model_cache: HashMap<String, Vec<ModelOption>>,
     pub overlay: Option<Overlay>,
     pub notice: Option<String>,
     pub tick: u64,
@@ -172,6 +185,7 @@ impl App {
             completions: Vec::new(),
             completion_idx: 0,
             workspace_files: Vec::new(),
+            model_cache: HashMap::new(),
             overlay: None,
             notice: None,
             tick: 0,
@@ -248,6 +262,22 @@ impl App {
                 }
                 BgMessage::FilesIndexed(files) => {
                     self.workspace_files = files;
+                }
+                BgMessage::ModelsLoaded { agent_id, models } => {
+                    self.model_cache.insert(agent_id.clone(), models.clone());
+                    if let Some(Overlay::ModelPicker {
+                        agent_id: open_id,
+                        models: open_models,
+                        loading,
+                        selected,
+                        ..
+                    }) = &mut self.overlay
+                        && *open_id == agent_id
+                    {
+                        *open_models = models;
+                        *loading = false;
+                        *selected = 0;
+                    }
                 }
             }
         }
@@ -466,9 +496,14 @@ impl App {
     fn handle_input_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Enter => {
+                let exact_slash = self.input.starts_with('/')
+                    && SLASH_COMMANDS
+                        .iter()
+                        .any(|(c, _)| c.split_whitespace().next() == Some(self.input.trim()));
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.insert_char('\n');
-                } else if !self.completions.is_empty()
+                } else if !exact_slash
+                    && !self.completions.is_empty()
                     && self.input.starts_with('/')
                     && !self.input.contains(' ')
                 {
@@ -606,6 +641,8 @@ impl App {
 
         let mut action: Option<String> = None;
         let mut selected_agent: Option<String> = None;
+        let mut selected_model: Option<Option<String>> = None;
+        let mut refresh_models_for: Option<String> = None;
         let mut selected_session_id: Option<String> = None;
 
         match &mut self.overlay {
@@ -654,6 +691,56 @@ impl App {
                     _ => {}
                 }
             }
+            Some(Overlay::ModelPicker {
+                agent_id,
+                query,
+                models,
+                loading,
+                selected,
+            }) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
+                    *loading = true;
+                    models.clear();
+                    *selected = 0;
+                    refresh_models_for = Some(agent_id.clone());
+                } else {
+                    let filtered = filter_models(models, query);
+                    match key.code {
+                        KeyCode::Up => *selected = selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            if *selected + 1 < filtered.len() {
+                                *selected += 1;
+                            }
+                        }
+                        KeyCode::PageUp => *selected = selected.saturating_sub(10),
+                        KeyCode::PageDown => {
+                            if !filtered.is_empty() {
+                                *selected = (*selected + 10).min(filtered.len() - 1);
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(choice) = filtered.get(*selected) {
+                                if choice.id.is_empty() {
+                                    selected_model = Some(None);
+                                } else {
+                                    selected_model = Some(Some(choice.id.clone()));
+                                }
+                            } else if !query.trim().is_empty() {
+                                selected_model = Some(Some(query.trim().to_string()));
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            query.pop();
+                            *selected = 0;
+                        }
+                        KeyCode::Char(c) => {
+                            query.push(c);
+                            *selected = 0;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Some(Overlay::SessionPicker { sessions, selected }) => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -671,7 +758,10 @@ impl App {
             None => {}
         }
 
-        if let Some(cmd) = action {
+        if let Some(aid) = refresh_models_for {
+            self.model_cache.remove(&aid);
+            self.spawn_model_fetch(aid);
+        } else if let Some(cmd) = action {
             self.overlay = None;
             let base = cmd.split_whitespace().next().unwrap_or(&cmd);
             if cmd.contains('<') {
@@ -684,6 +774,18 @@ impl App {
         } else if let Some(agent_id) = selected_agent {
             self.overlay = None;
             self.switch_agent(&agent_id);
+        } else if let Some(model_choice) = selected_model {
+            self.overlay = None;
+            match model_choice {
+                Some(m) => {
+                    self.active_tab_mut().session.model = Some(m.clone());
+                    self.notice = Some(format!("Model set to {m}"));
+                }
+                None => {
+                    self.active_tab_mut().session.model = None;
+                    self.notice = Some("Reset model to provider default".into());
+                }
+            }
         } else if let Some(sid) = selected_session_id {
             self.overlay = None;
             if let Ok(Some(sess)) = self.store.load_session(&sid) {
@@ -853,8 +955,10 @@ impl App {
             }
             "/model" => {
                 if arg.is_empty() {
+                    self.open_model_picker();
+                } else if arg.eq_ignore_ascii_case("default") || arg.eq_ignore_ascii_case("reset") {
                     self.active_tab_mut().session.model = None;
-                    self.notice = Some("Reset model to agent default".into());
+                    self.notice = Some("Reset model to provider default".into());
                 } else {
                     self.active_tab_mut().session.model = Some(arg.to_string());
                     self.notice = Some(format!("Model set to {arg}"));
@@ -1031,6 +1135,57 @@ impl App {
             .unwrap_or(0);
         self.overlay = Some(Overlay::AgentPicker { selected });
     }
+
+    fn open_model_picker(&mut self) {
+        let agent_id = self.active_tab_ref().session.agent_id.clone();
+        if let Some(cached) = self.model_cache.get(&agent_id).cloned() {
+            let cur_model = self.active_tab_ref().session.model.as_deref().unwrap_or("");
+            let selected = cached.iter().position(|m| m.id == cur_model).unwrap_or(0);
+            self.overlay = Some(Overlay::ModelPicker {
+                agent_id,
+                query: String::new(),
+                models: cached,
+                loading: false,
+                selected,
+            });
+            return;
+        }
+
+        self.overlay = Some(Overlay::ModelPicker {
+            agent_id: agent_id.clone(),
+            query: String::new(),
+            models: Vec::new(),
+            loading: true,
+            selected: 0,
+        });
+        self.spawn_model_fetch(agent_id);
+    }
+
+    fn spawn_model_fetch(&self, agent_id: String) {
+        let binary = self
+            .registry
+            .get(&agent_id)
+            .map(|a| a.info().binary_path.clone())
+            .unwrap_or_else(|| PathBuf::from(&agent_id));
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let models = fetch_models_for_agent(&agent_id, &binary).await;
+            let _ = tx.send(BgMessage::ModelsLoaded { agent_id, models });
+        });
+    }
+}
+
+pub fn filter_models<'a>(models: &'a [ModelOption], query: &str) -> Vec<&'a ModelOption> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return models.iter().collect();
+    }
+    models
+        .iter()
+        .filter(|m| {
+            m.id.to_ascii_lowercase().contains(&q) || m.label.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 fn filter_palette(query: &str) -> Vec<(String, String)> {

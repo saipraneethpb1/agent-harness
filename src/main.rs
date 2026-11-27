@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use crate::adapters::TurnRequest;
 use crate::adapters::discovery::discover_agents;
+use crate::adapters::models::fetch_models_for_agent;
 use crate::config::Config;
 use crate::core::event::{AgentEvent, PermissionMode};
 use crate::core::store::Store;
@@ -50,6 +51,8 @@ struct Cli {
 enum Commands {
     /// List all detected local coding agents and their status
     Agents,
+    /// List available models for the selected (or default) local agent
+    Models,
     /// Run a single non-interactive coding prompt through a local agent
     Run {
         /// Prompt to send to the agent
@@ -108,6 +111,28 @@ async fn main() -> Result<()> {
                     "{:<12} {:<20} {:<10} {:<26} {}",
                     info.id, info.name, status, ver, info.provider_hint
                 );
+            }
+            Ok(())
+        }
+        Some(Commands::Models) => {
+            let registry = discover_agents(&config).await;
+            let adapter = match cli.agent.as_deref() {
+                Some(id) => registry
+                    .get(id)
+                    .filter(|a| a.info().available)
+                    .ok_or_else(|| anyhow::anyhow!("agent '{id}' is not installed on PATH"))?,
+                None => registry
+                    .default_adapter(config.default_agent.as_deref(), &config.agent_priority)
+                    .ok_or_else(|| anyhow::anyhow!("no local coding agents detected on PATH"))?,
+            };
+            let models = fetch_models_for_agent(adapter.id(), &adapter.info().binary_path).await;
+            println!("Models for {} ({}):", adapter.name(), adapter.id());
+            for m in models.into_iter().filter(|m| !m.id.is_empty()) {
+                if m.label.is_empty() {
+                    println!("  {}", m.id);
+                } else {
+                    println!("  {:<36} {}", m.id, m.label);
+                }
             }
             Ok(())
         }

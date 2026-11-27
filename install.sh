@@ -14,8 +14,9 @@ if [ -f "$REPO_DIR/Cargo.toml" ]; then
     command -v cargo >/dev/null 2>&1 || err "cargo is required to build from source (https://rustup.rs)"
     info "Building opgyre (release)..."
     (cd "$REPO_DIR" && cargo build --release --quiet)
-    cp "$REPO_DIR/target/release/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
-    chmod +x "$INSTALL_DIR/$BIN_NAME"
+    cp "$REPO_DIR/target/release/$BIN_NAME" "$INSTALL_DIR/.$BIN_NAME.tmp"
+    chmod +x "$INSTALL_DIR/.$BIN_NAME.tmp"
+    mv -f "$INSTALL_DIR/.$BIN_NAME.tmp" "$INSTALL_DIR/$BIN_NAME"
 else
     REPO_URL="${OPGYRE_REPO_URL:-https://github.com/saipraneethpb1/opgyre.git}"
     command -v cargo >/dev/null 2>&1 || err "cargo is required (https://rustup.rs)"

@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph};
 
-use crate::tui::app::{App, Overlay};
+use crate::tui::app::{App, Overlay, filter_models};
 use crate::tui::theme;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
@@ -136,6 +136,129 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 })
                 .collect();
             frame.render_widget(List::new(items), inner);
+        }
+        Overlay::ModelPicker {
+            agent_id,
+            query,
+            models,
+            loading,
+            selected,
+        } => {
+            let title =
+                format!(" Models for {agent_id} (Enter select · Ctrl+R refresh · Esc close) ");
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme::ACCENT_CYAN))
+                .title(Span::styled(title, theme::title_style()))
+                .style(Style::default().bg(theme::BG_PANEL));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(2), Constraint::Min(3)])
+                .split(inner);
+
+            let search_text = if query.is_empty() {
+                Span::styled(
+                    "Type to filter or enter a custom model ID...",
+                    theme::muted_style(),
+                )
+            } else {
+                Span::styled(query.clone(), Style::default().fg(theme::FG_PRIMARY))
+            };
+            let search = Paragraph::new(Line::from(vec![
+                Span::styled(" / ", Style::default().fg(theme::ACCENT_CYAN)),
+                search_text,
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(theme::BORDER_NORMAL)),
+            );
+            frame.render_widget(search, chunks[0]);
+
+            if *loading {
+                frame.render_widget(
+                    Paragraph::new(Span::styled(
+                        format!(" Fetching available models from {agent_id}..."),
+                        Style::default().fg(theme::ACCENT_AMBER),
+                    )),
+                    chunks[1],
+                );
+                return;
+            }
+
+            let filtered = filter_models(models, query);
+            if filtered.is_empty() {
+                let msg = if query.trim().is_empty() {
+                    " No models returned. Type any model ID and press Enter.".to_string()
+                } else {
+                    format!(
+                        " No matches — press Enter to use custom model '{}'",
+                        query.trim()
+                    )
+                };
+                frame.render_widget(
+                    Paragraph::new(Span::styled(msg, Style::default().fg(theme::FG_SECONDARY))),
+                    chunks[1],
+                );
+                return;
+            }
+
+            let active_model = app.active_tab_ref().session.model.as_deref().unwrap_or("");
+            let visible_rows = chunks[1].height as usize;
+            let start = if *selected >= visible_rows && visible_rows > 0 {
+                selected + 1 - visible_rows
+            } else {
+                0
+            };
+
+            let items: Vec<ListItem> = filtered
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(visible_rows.max(1))
+                .map(|(i, m)| {
+                    let sel = i == *selected;
+                    let is_active = m.id == active_model;
+                    let bg = if sel {
+                        theme::BG_HIGHLIGHT
+                    } else {
+                        theme::BG_PANEL
+                    };
+                    let marker = if is_active { "● " } else { "  " };
+                    let marker_col = if is_active {
+                        theme::ACCENT_GREEN
+                    } else {
+                        theme::FG_MUTED
+                    };
+                    let display_id = if m.id.is_empty() {
+                        "(default)".to_string()
+                    } else {
+                        m.id.clone()
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {marker}"), Style::default().fg(marker_col).bg(bg)),
+                        Span::styled(
+                            format!("{:<34} ", display_id),
+                            Style::default()
+                                .fg(theme::FG_PRIMARY)
+                                .bg(bg)
+                                .add_modifier(if sel {
+                                    Modifier::BOLD
+                                } else {
+                                    Modifier::empty()
+                                }),
+                        ),
+                        Span::styled(
+                            m.label.clone(),
+                            Style::default().fg(theme::FG_SECONDARY).bg(bg),
+                        ),
+                    ]))
+                })
+                .collect();
+            frame.render_widget(List::new(items), chunks[1]);
         }
         Overlay::SessionPicker { sessions, selected } => {
             let block = Block::default()
