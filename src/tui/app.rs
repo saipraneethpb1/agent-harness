@@ -1,0 +1,1063 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+use crate::adapters::{AdapterRegistry, RunningTurn, TurnRequest};
+use crate::config::Config;
+use crate::core::event::{AgentEvent, PermissionMode};
+use crate::core::session::{Session, SessionStatus};
+use crate::core::store::{SessionSummary, Store};
+use crate::workspace::files::{fuzzy_match_files, list_workspace_files};
+use crate::workspace::git::{GitSnapshot, collect_git_snapshot};
+use crate::workspace::worktree::create_worktree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Input,
+    Chat,
+    Diff,
+}
+
+pub enum Overlay {
+    CommandPalette {
+        query: String,
+        selected: usize,
+        items: Vec<(String, String)>,
+    },
+    AgentPicker {
+        selected: usize,
+    },
+    SessionPicker {
+        sessions: Vec<SessionSummary>,
+        selected: usize,
+    },
+}
+
+pub enum BgMessage {
+    GitRefreshed {
+        tab_id: String,
+        snapshot: GitSnapshot,
+    },
+    WorktreeCreated {
+        tab_id: String,
+        path: PathBuf,
+        branch: Option<String>,
+    },
+    WorktreeError(String),
+    FilesIndexed(Vec<String>),
+}
+
+pub struct SessionTab {
+    pub session: Session,
+    pub running: Option<RunningTurn>,
+    pub git: GitSnapshot,
+    pub chat_scroll: usize,
+    pub auto_scroll: bool,
+    pub diff_selected_file: usize,
+    pub diff_scroll: usize,
+}
+
+impl SessionTab {
+    pub fn new(session: Session) -> Self {
+        Self {
+            session,
+            running: None,
+            git: GitSnapshot::default(),
+            chat_scroll: 0,
+            auto_scroll: true,
+            diff_selected_file: 0,
+            diff_scroll: 0,
+        }
+    }
+}
+
+const SLASH_COMMANDS: &[(&str, &str)] = &[
+    (
+        "/agent <id>",
+        "Switch active agent (claude, codex, cursor, grok, agy, opencode, pi)",
+    ),
+    ("/model <name>", "Set model override for current session"),
+    ("/new [agent]", "Open a new concurrent session tab"),
+    (
+        "/handoff <agent>",
+        "Hand off context & git diff to another agent in a new tab",
+    ),
+    (
+        "/worktree <name>",
+        "Create & switch tab to an isolated git worktree",
+    ),
+    ("/diff", "Toggle live git diff viewer panel"),
+    ("/resume", "Open saved session picker"),
+    ("/agents", "Open detected local agents picker"),
+    (
+        "/mode <mode>",
+        "Set permission mode (auto, accept-edits, plan, default)",
+    ),
+    ("/clear", "Clear current session transcript"),
+    ("/help", "Show available commands and shortcuts"),
+    ("/quit", "Exit opgyre"),
+];
+
+pub struct App {
+    pub config: Config,
+    pub registry: Arc<AdapterRegistry>,
+    pub store: Store,
+    pub tabs: Vec<SessionTab>,
+    pub active_tab: usize,
+    pub focus: FocusPane,
+    pub show_diff: bool,
+    pub show_thinking: bool,
+    pub expand_tools: bool,
+    pub input: String,
+    pub cursor: usize,
+    pub history: Vec<String>,
+    pub history_idx: Option<usize>,
+    pub completions: Vec<String>,
+    pub completion_idx: usize,
+    pub workspace_files: Vec<String>,
+    pub overlay: Option<Overlay>,
+    pub notice: Option<String>,
+    pub tick: u64,
+    pub should_quit: bool,
+    pub bg_tx: mpsc::UnboundedSender<BgMessage>,
+    pub bg_rx: mpsc::UnboundedReceiver<BgMessage>,
+}
+
+impl App {
+    pub fn new(
+        config: Config,
+        registry: Arc<AdapterRegistry>,
+        store: Store,
+        cwd: PathBuf,
+        initial_agent: Option<String>,
+        initial_model: Option<String>,
+        resumed_session: Option<Session>,
+    ) -> Self {
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+
+        let default_mode = config.default_mode.unwrap_or(PermissionMode::Auto);
+        let first_session = if let Some(sess) = resumed_session {
+            sess
+        } else {
+            let agent_id = initial_agent
+                .or_else(|| {
+                    registry
+                        .default_adapter(config.default_agent.as_deref(), &config.agent_priority)
+                        .map(|a| a.id().to_string())
+                })
+                .unwrap_or_else(|| "claude".to_string());
+            let model = initial_model.or_else(|| config.default_model.clone());
+            Session::new(agent_id, model, default_mode, cwd.clone())
+        };
+
+        let first_tab_id = first_session.id.clone();
+        let first_cwd = first_session.cwd.clone();
+
+        let app = Self {
+            config,
+            registry,
+            store,
+            tabs: vec![SessionTab::new(first_session)],
+            active_tab: 0,
+            focus: FocusPane::Input,
+            show_diff: false,
+            show_thinking: false,
+            expand_tools: false,
+            input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            completions: Vec::new(),
+            completion_idx: 0,
+            workspace_files: Vec::new(),
+            overlay: None,
+            notice: None,
+            tick: 0,
+            should_quit: false,
+            bg_tx,
+            bg_rx,
+        };
+
+        app.spawn_git_refresh(first_tab_id, first_cwd);
+        app.spawn_file_index(cwd);
+        app
+    }
+
+    pub fn active_tab_ref(&self) -> &SessionTab {
+        &self.tabs[self.active_tab]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut SessionTab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    pub fn spawn_git_refresh(&self, tab_id: String, cwd: PathBuf) {
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let snapshot = collect_git_snapshot(&cwd).await;
+            let _ = tx.send(BgMessage::GitRefreshed { tab_id, snapshot });
+        });
+    }
+
+    pub fn spawn_file_index(&self, cwd: PathBuf) {
+        let tx = self.bg_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let files = list_workspace_files(&cwd, 5000);
+            let _ = tx.send(BgMessage::FilesIndexed(files));
+        });
+    }
+
+    pub fn poll_background(&mut self) {
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgMessage::GitRefreshed { tab_id, snapshot } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
+                        tab.git = snapshot;
+                        if tab.diff_selected_file >= tab.git.files.len() {
+                            tab.diff_selected_file = 0;
+                        }
+                    }
+                }
+                BgMessage::WorktreeCreated {
+                    tab_id,
+                    path,
+                    branch,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
+                        tab.session.cwd = path.clone();
+                        tab.session.worktree_branch = branch.clone();
+                        tab.session.native_session_id = None;
+                        tab.session.push_system_message(format!(
+                            "Switched tab to isolated git worktree: {} ({})",
+                            path.display(),
+                            branch.as_deref().unwrap_or("detached")
+                        ));
+                        let _ = self.store.save_session(&tab.session);
+                        self.notice = Some(format!("Worktree ready: {}", path.display()));
+                    }
+                    self.spawn_git_refresh(tab_id, path.clone());
+                    self.spawn_file_index(path);
+                }
+                BgMessage::WorktreeError(err) => {
+                    self.notice = Some(err.clone());
+                    self.active_tab_mut()
+                        .session
+                        .push_system_message(format!("Worktree error: {err}"));
+                }
+                BgMessage::FilesIndexed(files) => {
+                    self.workspace_files = files;
+                }
+            }
+        }
+
+        let mut completed_tabs: Vec<(String, PathBuf)> = Vec::new();
+        for tab in &mut self.tabs {
+            let mut finished = false;
+            if let Some(running) = &mut tab.running {
+                while let Ok(ev) = running.rx.try_recv() {
+                    if matches!(ev, AgentEvent::TurnComplete { .. }) {
+                        finished = true;
+                    }
+                    tab.session.apply_event(ev);
+                }
+            }
+            if finished {
+                tab.running = None;
+                let _ = self.store.save_session(&tab.session);
+                completed_tabs.push((tab.session.id.clone(), tab.session.cwd.clone()));
+            }
+        }
+
+        for (tid, cwd) in completed_tabs {
+            self.spawn_git_refresh(tid, cwd);
+        }
+    }
+
+    pub fn on_tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.tick.is_multiple_of(80) {
+            let tid = self.active_tab_ref().session.id.clone();
+            let cwd = self.active_tab_ref().session.cwd.clone();
+            self.spawn_git_refresh(tid, cwd);
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                if self.focus == FocusPane::Diff && self.show_diff {
+                    let tab = self.active_tab_mut();
+                    tab.diff_scroll = tab.diff_scroll.saturating_sub(3);
+                } else {
+                    let tab = self.active_tab_mut();
+                    tab.auto_scroll = false;
+                    tab.chat_scroll = tab.chat_scroll.saturating_sub(3);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if self.focus == FocusPane::Diff && self.show_diff {
+                    let tab = self.active_tab_mut();
+                    tab.diff_scroll = tab.diff_scroll.saturating_add(3);
+                } else {
+                    let tab = self.active_tab_mut();
+                    tab.chat_scroll = tab.chat_scroll.saturating_add(3);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        self.notice = None;
+
+        if self.overlay.is_some() {
+            self.handle_overlay_key(key);
+            return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('c') => {
+                    if self.active_tab_ref().session.status == SessionStatus::Running {
+                        self.cancel_active_turn();
+                    } else if !self.input.is_empty() {
+                        self.input.clear();
+                        self.cursor = 0;
+                        self.completions.clear();
+                    } else {
+                        self.should_quit = true;
+                    }
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    self.open_command_palette();
+                    return;
+                }
+                KeyCode::Char('a') => {
+                    self.open_agent_picker();
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    self.show_diff = !self.show_diff;
+                    if self.show_diff {
+                        let tid = self.active_tab_ref().session.id.clone();
+                        let cwd = self.active_tab_ref().session.cwd.clone();
+                        self.spawn_git_refresh(tid, cwd);
+                    } else if self.focus == FocusPane::Diff {
+                        self.focus = FocusPane::Input;
+                    }
+                    return;
+                }
+                KeyCode::Char('t') => {
+                    self.new_tab(None);
+                    return;
+                }
+                KeyCode::Char('w') => {
+                    self.close_active_tab();
+                    return;
+                }
+                KeyCode::Char('o') => {
+                    self.expand_tools = !self.expand_tools;
+                    self.show_thinking = !self.show_thinking;
+                    self.notice = Some(if self.expand_tools {
+                        "Expanded thinking & tool outputs".into()
+                    } else {
+                        "Collapsed thinking & tool outputs".into()
+                    });
+                    return;
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+                    let idx = (c as u8 - b'1') as usize;
+                    if idx < self.tabs.len() {
+                        self.active_tab = idx;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Left => {
+                    if self.active_tab > 0 {
+                        self.active_tab -= 1;
+                    }
+                    return;
+                }
+                KeyCode::Right => {
+                    if self.active_tab + 1 < self.tabs.len() {
+                        self.active_tab += 1;
+                    }
+                    return;
+                }
+                KeyCode::Enter => {
+                    if self.focus == FocusPane::Input {
+                        self.insert_char('\n');
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::BackTab => {
+                let next = self.active_tab_ref().session.mode.next();
+                self.active_tab_mut().session.mode = next;
+                self.notice = Some(format!("Permission mode: {next}"));
+                return;
+            }
+            KeyCode::Esc => {
+                if !self.completions.is_empty() {
+                    self.completions.clear();
+                } else if self.active_tab_ref().session.status == SessionStatus::Running {
+                    self.cancel_active_turn();
+                } else if self.focus != FocusPane::Input {
+                    self.focus = FocusPane::Input;
+                }
+                return;
+            }
+            KeyCode::Tab => {
+                if self.focus == FocusPane::Input && !self.completions.is_empty() {
+                    self.accept_completion();
+                    return;
+                }
+                self.focus = match self.focus {
+                    FocusPane::Input => FocusPane::Chat,
+                    FocusPane::Chat => {
+                        if self.show_diff {
+                            FocusPane::Diff
+                        } else {
+                            FocusPane::Input
+                        }
+                    }
+                    FocusPane::Diff => FocusPane::Input,
+                };
+                return;
+            }
+            KeyCode::PageUp => {
+                let tab = self.active_tab_mut();
+                tab.auto_scroll = false;
+                tab.chat_scroll = tab.chat_scroll.saturating_sub(12);
+                return;
+            }
+            KeyCode::PageDown => {
+                let tab = self.active_tab_mut();
+                tab.chat_scroll = tab.chat_scroll.saturating_add(12);
+                return;
+            }
+            _ => {}
+        }
+
+        match self.focus {
+            FocusPane::Input => self.handle_input_key(key),
+            FocusPane::Chat => self.handle_chat_key(key),
+            FocusPane::Diff => self.handle_diff_key(key),
+        }
+    }
+
+    fn handle_input_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Enter => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.insert_char('\n');
+                } else if !self.completions.is_empty()
+                    && self.input.starts_with('/')
+                    && !self.input.contains(' ')
+                {
+                    self.accept_completion();
+                } else {
+                    self.submit_input();
+                }
+            }
+            KeyCode::Backspace => {
+                if self.cursor > 0 {
+                    let prev = prev_char_boundary(&self.input, self.cursor);
+                    self.input.drain(prev..self.cursor);
+                    self.cursor = prev;
+                    self.refresh_completions();
+                }
+            }
+            KeyCode::Delete => {
+                if self.cursor < self.input.len() {
+                    let next = next_char_boundary(&self.input, self.cursor);
+                    self.input.drain(self.cursor..next);
+                    self.refresh_completions();
+                }
+            }
+            KeyCode::Left => {
+                if self.cursor > 0 {
+                    self.cursor = prev_char_boundary(&self.input, self.cursor);
+                }
+            }
+            KeyCode::Right => {
+                if self.cursor < self.input.len() {
+                    self.cursor = next_char_boundary(&self.input, self.cursor);
+                }
+            }
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.len(),
+            KeyCode::Up => {
+                if !self.completions.is_empty() {
+                    self.completion_idx = self.completion_idx.saturating_sub(1);
+                } else if !self.history.is_empty() {
+                    let next = match self.history_idx {
+                        None => self.history.len() - 1,
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    self.history_idx = Some(next);
+                    self.input = self.history[next].clone();
+                    self.cursor = self.input.len();
+                }
+            }
+            KeyCode::Down => {
+                if !self.completions.is_empty() {
+                    if self.completion_idx + 1 < self.completions.len().min(8) {
+                        self.completion_idx += 1;
+                    }
+                } else if let Some(i) = self.history_idx {
+                    if i + 1 < self.history.len() {
+                        self.history_idx = Some(i + 1);
+                        self.input = self.history[i + 1].clone();
+                        self.cursor = self.input.len();
+                    } else {
+                        self.history_idx = None;
+                        self.input.clear();
+                        self.cursor = 0;
+                    }
+                }
+            }
+            KeyCode::Char(c) => {
+                self.insert_char(c);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_chat_key(&mut self, key: KeyEvent) {
+        let tab = self.active_tab_mut();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                tab.chat_scroll = tab.chat_scroll.saturating_add(2);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                tab.auto_scroll = false;
+                tab.chat_scroll = tab.chat_scroll.saturating_sub(2);
+            }
+            KeyCode::Char('G') => {
+                tab.auto_scroll = true;
+            }
+            KeyCode::Char('g') => {
+                tab.auto_scroll = false;
+                tab.chat_scroll = 0;
+            }
+            KeyCode::Char('i') => {
+                self.focus = FocusPane::Input;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_diff_key(&mut self, key: KeyEvent) {
+        let tab = self.active_tab_mut();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if tab.diff_selected_file + 1 < tab.git.files.len() {
+                    tab.diff_selected_file += 1;
+                    tab.diff_scroll = 0;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if tab.diff_selected_file > 0 {
+                    tab.diff_selected_file -= 1;
+                    tab.diff_scroll = 0;
+                }
+            }
+            KeyCode::Char('J') => {
+                tab.diff_scroll = tab.diff_scroll.saturating_add(4);
+            }
+            KeyCode::Char('K') => {
+                tab.diff_scroll = tab.diff_scroll.saturating_sub(4);
+            }
+            KeyCode::Char('r') => {
+                let tid = tab.session.id.clone();
+                let cwd = tab.session.cwd.clone();
+                self.spawn_git_refresh(tid, cwd);
+            }
+            KeyCode::Char('i') => {
+                self.focus = FocusPane::Input;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_overlay_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Esc {
+            self.overlay = None;
+            return;
+        }
+
+        let mut action: Option<String> = None;
+        let mut selected_agent: Option<String> = None;
+        let mut selected_session_id: Option<String> = None;
+
+        match &mut self.overlay {
+            Some(Overlay::CommandPalette {
+                query,
+                selected,
+                items,
+            }) => match key.code {
+                KeyCode::Up => *selected = selected.saturating_sub(1),
+                KeyCode::Down => {
+                    if *selected + 1 < items.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some((cmd, _)) = items.get(*selected) {
+                        action = Some(cmd.clone());
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    *items = filter_palette(query);
+                    *selected = 0;
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
+                    *items = filter_palette(query);
+                    *selected = 0;
+                }
+                _ => {}
+            },
+            Some(Overlay::AgentPicker { selected }) => {
+                let count = self.registry.all().len();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if *selected + 1 < count {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if let Some(adapter) = self.registry.all().get(*selected) {
+                            selected_agent = Some(adapter.id().to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(Overlay::SessionPicker { sessions, selected }) => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if *selected + 1 < sessions.len() {
+                        *selected += 1;
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(s) = sessions.get(*selected) {
+                        selected_session_id = Some(s.id.clone());
+                    }
+                }
+                _ => {}
+            },
+            None => {}
+        }
+
+        if let Some(cmd) = action {
+            self.overlay = None;
+            let base = cmd.split_whitespace().next().unwrap_or(&cmd);
+            if cmd.contains('<') {
+                self.input = format!("{base} ");
+                self.cursor = self.input.len();
+                self.focus = FocusPane::Input;
+            } else {
+                self.execute_slash_command(base);
+            }
+        } else if let Some(agent_id) = selected_agent {
+            self.overlay = None;
+            self.switch_agent(&agent_id);
+        } else if let Some(sid) = selected_session_id {
+            self.overlay = None;
+            if let Ok(Some(sess)) = self.store.load_session(&sid) {
+                let tid = sess.id.clone();
+                let cwd = sess.cwd.clone();
+                self.tabs.push(SessionTab::new(sess));
+                self.active_tab = self.tabs.len() - 1;
+                self.spawn_git_refresh(tid, cwd);
+            }
+        }
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.input.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+        self.refresh_completions();
+    }
+
+    fn refresh_completions(&mut self) {
+        self.completions.clear();
+        self.completion_idx = 0;
+
+        if self.input.starts_with('/') && !self.input.contains(' ') {
+            let q = self.input.to_ascii_lowercase();
+            self.completions = SLASH_COMMANDS
+                .iter()
+                .filter(|(cmd, _)| cmd.starts_with(&q))
+                .map(|(cmd, desc)| format!("{cmd}  — {desc}"))
+                .collect();
+            return;
+        }
+
+        let before = &self.input[..self.cursor.min(self.input.len())];
+        if let Some(at_pos) = before.rfind('@') {
+            let valid_start = at_pos == 0
+                || before[..at_pos]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_whitespace());
+            if valid_start {
+                let query = &before[at_pos + 1..];
+                if !query.contains(char::is_whitespace) {
+                    self.completions = fuzzy_match_files(&self.workspace_files, query, 8)
+                        .into_iter()
+                        .map(|f| format!("@{f}"))
+                        .collect();
+                }
+            }
+        }
+    }
+
+    fn accept_completion(&mut self) {
+        let Some(chosen) = self.completions.get(self.completion_idx).cloned() else {
+            return;
+        };
+        if chosen.starts_with('/') {
+            let cmd = chosen.split_whitespace().next().unwrap_or(&chosen);
+            self.input = format!("{cmd} ");
+            self.cursor = self.input.len();
+        } else if chosen.starts_with('@') {
+            let before = &self.input[..self.cursor.min(self.input.len())];
+            if let Some(at_pos) = before.rfind('@') {
+                let after = self.input[self.cursor..].to_string();
+                self.input.truncate(at_pos);
+                self.input.push_str(&chosen);
+                self.input.push(' ');
+                self.cursor = self.input.len();
+                self.input.push_str(&after);
+            }
+        }
+        self.completions.clear();
+        self.completion_idx = 0;
+    }
+
+    fn submit_input(&mut self) {
+        let prompt = self.input.trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        self.input.clear();
+        self.cursor = 0;
+        self.completions.clear();
+        self.history.push(prompt.clone());
+        self.history_idx = None;
+
+        if prompt.starts_with('/') {
+            self.execute_slash_command(&prompt);
+            return;
+        }
+
+        self.send_prompt(prompt);
+    }
+
+    fn send_prompt(&mut self, prompt: String) {
+        if self.active_tab_ref().session.status == SessionStatus::Running {
+            self.notice = Some("Agent is busy — press Esc to cancel first".into());
+            return;
+        }
+
+        let agent_id = self.active_tab_ref().session.agent_id.clone();
+        let Some(adapter) = self.registry.get(&agent_id) else {
+            self.active_tab_mut()
+                .session
+                .push_system_message(format!("Unknown agent '{agent_id}'. Use /agent to switch."));
+            return;
+        };
+
+        if !adapter.info().available {
+            self.active_tab_mut().session.push_system_message(format!(
+                "Agent '{}' ({}) is not installed on PATH. Press Ctrl+A to pick an available agent.",
+                adapter.id(),
+                adapter.info().binary_path.display()
+            ));
+            return;
+        }
+
+        let override_cfg = self.config.agent_overrides.get(&agent_id).cloned();
+        let tab = self.active_tab_mut();
+        tab.session.push_user_message(&prompt);
+        tab.auto_scroll = true;
+
+        let req = TurnRequest {
+            prompt,
+            cwd: tab.session.cwd.clone(),
+            model: tab
+                .session
+                .model
+                .clone()
+                .or_else(|| override_cfg.as_ref().and_then(|o| o.model.clone())),
+            mode: tab.session.mode,
+            native_session_id: tab.session.native_session_id.clone(),
+            extra_args: override_cfg
+                .as_ref()
+                .map(|o| o.extra_args.clone())
+                .unwrap_or_default(),
+            env: override_cfg.map(|o| o.env).unwrap_or_else(HashMap::new),
+        };
+
+        tab.running = Some(adapter.spawn_turn(req));
+        let _ = self.store.save_session(&self.tabs[self.active_tab].session);
+    }
+
+    fn cancel_active_turn(&mut self) {
+        let tab = self.active_tab_mut();
+        if let Some(running) = &mut tab.running {
+            running.cancel();
+        }
+        tab.running = None;
+        tab.session.status = SessionStatus::Idle;
+        self.notice = Some("Cancelled active turn".into());
+    }
+
+    fn execute_slash_command(&mut self, raw: &str) {
+        let mut parts = raw.splitn(2, ' ');
+        let cmd = parts.next().unwrap_or("").trim();
+        let arg = parts.next().unwrap_or("").trim();
+
+        match cmd {
+            "/quit" | "/q" | "/exit" => self.should_quit = true,
+            "/agents" => self.open_agent_picker(),
+            "/agent" => {
+                if arg.is_empty() {
+                    self.open_agent_picker();
+                } else {
+                    self.switch_agent(arg);
+                }
+            }
+            "/model" => {
+                if arg.is_empty() {
+                    self.active_tab_mut().session.model = None;
+                    self.notice = Some("Reset model to agent default".into());
+                } else {
+                    self.active_tab_mut().session.model = Some(arg.to_string());
+                    self.notice = Some(format!("Model set to {arg}"));
+                }
+            }
+            "/new" => {
+                let target = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                self.new_tab(target);
+            }
+            "/handoff" => {
+                if arg.is_empty() {
+                    self.active_tab_mut()
+                        .session
+                        .push_system_message("Usage: /handoff <agent_id>");
+                    return;
+                }
+                let git_summary = if self.active_tab_ref().git.raw_diff.is_empty() {
+                    None
+                } else {
+                    Some(self.active_tab_ref().git.raw_diff.clone())
+                };
+                let ctx = self
+                    .active_tab_ref()
+                    .session
+                    .build_handoff_context(git_summary.as_deref());
+                self.new_tab(Some(arg.to_string()));
+                self.send_prompt(ctx);
+            }
+            "/worktree" | "/wt" => {
+                if arg.is_empty() {
+                    self.active_tab_mut()
+                        .session
+                        .push_system_message("Usage: /worktree <name>");
+                    return;
+                }
+                let tab_id = self.active_tab_ref().session.id.clone();
+                let cwd = self.active_tab_ref().session.cwd.clone();
+                let name = arg.to_string();
+                let tx = self.bg_tx.clone();
+                self.notice = Some(format!("Creating worktree '{name}'..."));
+                tokio::spawn(async move {
+                    match create_worktree(&cwd, &name).await {
+                        Ok(wt) => {
+                            let _ = tx.send(BgMessage::WorktreeCreated {
+                                tab_id,
+                                path: wt.path,
+                                branch: wt.branch,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMessage::WorktreeError(e.to_string()));
+                        }
+                    }
+                });
+            }
+            "/diff" => {
+                self.show_diff = !self.show_diff;
+                if self.show_diff {
+                    let tid = self.active_tab_ref().session.id.clone();
+                    let cwd = self.active_tab_ref().session.cwd.clone();
+                    self.spawn_git_refresh(tid, cwd);
+                }
+            }
+            "/resume" => {
+                let sessions = self.store.list_sessions(30).unwrap_or_default();
+                self.overlay = Some(Overlay::SessionPicker {
+                    sessions,
+                    selected: 0,
+                });
+            }
+            "/mode" => {
+                if let Some(m) = PermissionMode::parse(arg) {
+                    self.active_tab_mut().session.mode = m;
+                    self.notice = Some(format!("Permission mode: {m}"));
+                } else {
+                    self.active_tab_mut().session.push_system_message(
+                        "Modes: auto | accept-edits | plan | default (or press Shift+Tab)",
+                    );
+                }
+            }
+            "/clear" => {
+                let tab = self.active_tab_mut();
+                tab.session.messages.clear();
+                tab.session.native_session_id = None;
+                tab.session.title = "New Session".into();
+                tab.chat_scroll = 0;
+                tab.auto_scroll = true;
+            }
+            "/help" => {
+                let mut help = String::from("Commands:\n");
+                for (c, d) in SLASH_COMMANDS {
+                    help.push_str(&format!("  {c:<18} {d}\n"));
+                }
+                self.active_tab_mut().session.push_system_message(help);
+            }
+            _ => {
+                self.active_tab_mut().session.push_system_message(format!(
+                    "Unknown command '{cmd}'. Type /help for options."
+                ));
+            }
+        }
+    }
+
+    fn switch_agent(&mut self, agent_id: &str) {
+        let Some(adapter) = self.registry.get(agent_id) else {
+            self.notice = Some(format!("Agent '{agent_id}' not found"));
+            return;
+        };
+        if !adapter.info().available {
+            self.notice = Some(format!("Agent '{agent_id}' is not installed on PATH"));
+            return;
+        }
+        let tab = self.active_tab_mut();
+        if tab.session.agent_id != adapter.id() {
+            tab.session.agent_id = adapter.id().to_string();
+            tab.session.native_session_id = None;
+            tab.session.model = None;
+            tab.session.push_system_message(format!(
+                "Switched agent to {} ({})",
+                adapter.name(),
+                adapter.id()
+            ));
+        }
+        self.notice = Some(format!("Active agent: {}", adapter.name()));
+    }
+
+    fn new_tab(&mut self, agent_override: Option<String>) {
+        let cwd = self.active_tab_ref().session.cwd.clone();
+        let mode = self.active_tab_ref().session.mode;
+        let agent_id = agent_override
+            .filter(|id| self.registry.get(id).is_some_and(|a| a.info().available))
+            .unwrap_or_else(|| self.active_tab_ref().session.agent_id.clone());
+
+        let sess = Session::new(agent_id, None, mode, cwd.clone());
+        let tid = sess.id.clone();
+        self.tabs.push(SessionTab::new(sess));
+        self.active_tab = self.tabs.len() - 1;
+        self.spawn_git_refresh(tid, cwd);
+    }
+
+    fn close_active_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            self.notice = Some("Cannot close last tab (Ctrl+Q to quit)".into());
+            return;
+        }
+        if let Some(running) = &mut self.tabs[self.active_tab].running {
+            running.cancel();
+        }
+        self.tabs.remove(self.active_tab);
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn open_command_palette(&mut self) {
+        self.overlay = Some(Overlay::CommandPalette {
+            query: String::new(),
+            selected: 0,
+            items: filter_palette(""),
+        });
+    }
+
+    fn open_agent_picker(&mut self) {
+        let cur_id = &self.active_tab_ref().session.agent_id;
+        let selected = self
+            .registry
+            .all()
+            .iter()
+            .position(|a| a.id() == cur_id)
+            .unwrap_or(0);
+        self.overlay = Some(Overlay::AgentPicker { selected });
+    }
+}
+
+fn filter_palette(query: &str) -> Vec<(String, String)> {
+    let q = query.to_ascii_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .filter(|(c, d)| {
+            q.is_empty()
+                || c.to_ascii_lowercase().contains(&q)
+                || d.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(c, d)| (c.to_string(), d.to_string()))
+        .collect()
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    s[..idx]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    s[idx..]
+        .char_indices()
+        .nth(1)
+        .map(|(i, _)| idx + i)
+        .unwrap_or(s.len())
+}
