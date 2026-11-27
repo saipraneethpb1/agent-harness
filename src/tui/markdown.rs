@@ -14,9 +14,9 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
                 in_code_block = true;
                 let lang = rest.trim();
                 let header = if lang.is_empty() {
-                    "┌─ code".to_string()
+                    "╭─ code".to_string()
                 } else {
-                    format!("┌─ {lang}")
+                    format!("╭─ {lang}")
                 };
                 lines.push(Line::from(Span::styled(
                     header,
@@ -25,7 +25,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             } else {
                 in_code_block = false;
                 lines.push(Line::from(Span::styled(
-                    "└─",
+                    "╰─",
                     Style::default().fg(theme::FG_MUTED),
                 )));
             }
@@ -34,12 +34,10 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
 
         if in_code_block {
             lines.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(theme::FG_MUTED)),
+                Span::styled("│ ", Style::default().fg(theme::BORDER_NORMAL)),
                 Span::styled(
                     raw.to_string(),
-                    Style::default()
-                        .fg(theme::ACCENT_CYAN)
-                        .bg(theme::BG_SURFACE),
+                    Style::default().fg(theme::ACCENT_TEAL).bg(theme::BG_PANEL),
                 ),
             ]));
             continue;
@@ -58,7 +56,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             lines.push(Line::from(Span::styled(
                 h.to_string(),
                 Style::default()
-                    .fg(theme::ACCENT_CYAN)
+                    .fg(theme::ACCENT_INDIGO)
                     .add_modifier(Modifier::BOLD),
             )));
             continue;
@@ -67,7 +65,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             lines.push(Line::from(Span::styled(
                 h.to_string(),
                 Style::default()
-                    .fg(theme::ACCENT_CYAN)
+                    .fg(theme::ACCENT_INDIGO)
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
             )));
             continue;
@@ -80,7 +78,7 @@ pub fn render_markdown(input: &str) -> Vec<Line<'static>> {
             let indent_len = raw.len().saturating_sub(trimmed.len());
             let mut spans = vec![
                 Span::raw(" ".repeat(indent_len)),
-                Span::styled("• ", Style::default().fg(theme::ACCENT_CYAN)),
+                Span::styled("• ", Style::default().fg(theme::ACCENT_INDIGO)),
             ];
             spans.extend(parse_inline(item));
             lines.push(Line::from(spans));

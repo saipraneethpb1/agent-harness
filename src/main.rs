@@ -129,9 +129,9 @@ async fn main() -> Result<()> {
             println!("Models for {} ({}):", adapter.name(), adapter.id());
             for m in models.into_iter().filter(|m| !m.id.is_empty()) {
                 if m.label.is_empty() {
-                    println!("  {}", m.id);
+                    println!("  {:<24} {}", m.display_name, m.id);
                 } else {
-                    println!("  {:<36} {}", m.id, m.label);
+                    println!("  {:<24} {:<30} {}", m.display_name, m.id, m.label);
                 }
             }
             Ok(())

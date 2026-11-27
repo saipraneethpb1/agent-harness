@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+use crate::adapters::models::format_model_display;
 use crate::core::event::{AgentEvent, PermissionMode, TokenUsage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +128,26 @@ impl Session {
             status: SessionStatus::Idle,
             last_error: None,
         }
+    }
+
+    pub fn display_model(&self) -> Option<String> {
+        self.model
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .map(format_model_display)
+    }
+
+    pub fn active_running_tool(&self) -> Option<&ToolCallRecord> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .and_then(|m| {
+                m.tool_calls
+                    .iter()
+                    .rev()
+                    .find(|tc| tc.status == ToolStatus::Running)
+            })
     }
 
     pub fn push_user_message(&mut self, text: &str) {

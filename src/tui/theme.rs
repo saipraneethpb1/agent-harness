@@ -1,33 +1,35 @@
 use ratatui::style::{Color, Modifier, Style};
 
-pub const BG_SURFACE: Color = Color::Rgb(18, 20, 26);
-pub const BG_PANEL: Color = Color::Rgb(24, 27, 36);
-pub const BG_HIGHLIGHT: Color = Color::Rgb(38, 44, 58);
+pub const BG_SURFACE: Color = Color::Rgb(13, 15, 20);
+pub const BG_PANEL: Color = Color::Rgb(20, 23, 32);
+pub const BG_ELEVATED: Color = Color::Rgb(25, 29, 42);
+pub const BG_HIGHLIGHT: Color = Color::Rgb(30, 34, 48);
 
-pub const FG_PRIMARY: Color = Color::Rgb(230, 234, 242);
-pub const FG_SECONDARY: Color = Color::Rgb(152, 162, 182);
-pub const FG_MUTED: Color = Color::Rgb(96, 105, 124);
+pub const FG_PRIMARY: Color = Color::Rgb(236, 239, 248);
+pub const FG_SECONDARY: Color = Color::Rgb(148, 156, 178);
+pub const FG_MUTED: Color = Color::Rgb(92, 100, 122);
 
-pub const ACCENT_CYAN: Color = Color::Rgb(86, 204, 242);
+pub const ACCENT_INDIGO: Color = Color::Rgb(129, 140, 248);
 pub const ACCENT_VIOLET: Color = Color::Rgb(167, 139, 250);
-pub const ACCENT_GREEN: Color = Color::Rgb(74, 222, 128);
-pub const ACCENT_AMBER: Color = Color::Rgb(251, 191, 36);
+pub const ACCENT_GREEN: Color = Color::Rgb(52, 211, 153);
+pub const ACCENT_AMBER: Color = Color::Rgb(245, 158, 11);
 pub const ACCENT_RED: Color = Color::Rgb(248, 113, 113);
 pub const ACCENT_BLUE: Color = Color::Rgb(96, 165, 250);
+pub const ACCENT_TEAL: Color = Color::Rgb(45, 212, 191);
 
-pub const BORDER_NORMAL: Color = Color::Rgb(52, 58, 74);
-pub const BORDER_FOCUSED: Color = ACCENT_CYAN;
+pub const BORDER_NORMAL: Color = Color::Rgb(42, 47, 66);
+pub const BORDER_FOCUSED: Color = ACCENT_INDIGO;
 
 pub fn agent_color(agent_id: &str) -> Color {
     match agent_id {
-        "claude" => Color::Rgb(234, 155, 105),
+        "claude" => Color::Rgb(224, 142, 109),
         "codex" => ACCENT_GREEN,
         "cursor" => ACCENT_BLUE,
         "grok" => ACCENT_VIOLET,
-        "agy" => ACCENT_CYAN,
-        "opencode" => ACCENT_AMBER,
+        "agy" => ACCENT_TEAL,
+        "opencode" => Color::Rgb(251, 191, 36),
         "pi" => Color::Rgb(244, 114, 182),
-        _ => ACCENT_CYAN,
+        _ => ACCENT_INDIGO,
     }
 }
 
@@ -39,9 +41,21 @@ pub fn border_style(focused: bool) -> Style {
     }
 }
 
-pub fn title_style() -> Style {
+pub fn title_style(focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .fg(ACCENT_INDIGO)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(FG_SECONDARY)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+pub fn modal_title_style() -> Style {
     Style::default()
-        .fg(ACCENT_CYAN)
+        .fg(ACCENT_INDIGO)
         .add_modifier(Modifier::BOLD)
 }
 

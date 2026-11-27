@@ -2,9 +2,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
-use crate::adapters::models::{ModelOption, fetch_models_for_agent};
+use crate::adapters::models::{ModelOption, fetch_models_for_agent, format_model_display};
 use crate::adapters::{AdapterRegistry, RunningTurn, TurnRequest};
 use crate::config::Config;
 use crate::core::event::{AgentEvent, PermissionMode};
@@ -29,6 +30,7 @@ pub enum Overlay {
     },
     AgentPicker {
         selected: usize,
+        is_startup: bool,
     },
     ModelPicker {
         agent_id: String,
@@ -64,6 +66,7 @@ pub enum BgMessage {
 pub struct SessionTab {
     pub session: Session,
     pub running: Option<RunningTurn>,
+    pub turn_started_at: Option<Instant>,
     pub git: GitSnapshot,
     pub chat_scroll: usize,
     pub auto_scroll: bool,
@@ -76,6 +79,7 @@ impl SessionTab {
         Self {
             session,
             running: None,
+            turn_started_at: None,
             git: GitSnapshot::default(),
             chat_scroll: 0,
             auto_scroll: true,
@@ -151,6 +155,9 @@ impl App {
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
         let default_mode = config.default_mode.unwrap_or(PermissionMode::Auto);
+        let show_startup_picker =
+            resumed_session.is_none() && initial_agent.is_none() && config.default_agent.is_none();
+
         let first_session = if let Some(sess) = resumed_session {
             sess
         } else {
@@ -167,6 +174,19 @@ impl App {
 
         let first_tab_id = first_session.id.clone();
         let first_cwd = first_session.cwd.clone();
+        let initial_overlay = if show_startup_picker {
+            let selected = registry
+                .all()
+                .iter()
+                .position(|a| a.id() == first_session.agent_id)
+                .unwrap_or(0);
+            Some(Overlay::AgentPicker {
+                selected,
+                is_startup: true,
+            })
+        } else {
+            None
+        };
 
         let app = Self {
             config,
@@ -186,7 +206,7 @@ impl App {
             completion_idx: 0,
             workspace_files: Vec::new(),
             model_cache: HashMap::new(),
-            overlay: None,
+            overlay: initial_overlay,
             notice: None,
             tick: 0,
             should_quit: false,
@@ -287,6 +307,9 @@ impl App {
             let mut finished = false;
             if let Some(running) = &mut tab.running {
                 while let Ok(ev) = running.rx.try_recv() {
+                    if matches!(ev, AgentEvent::TurnComplete { .. } | AgentEvent::Error(_)) {
+                        tab.turn_started_at = None;
+                    }
                     if matches!(ev, AgentEvent::TurnComplete { .. }) {
                         finished = true;
                     }
@@ -295,6 +318,7 @@ impl App {
             }
             if finished {
                 tab.running = None;
+                tab.turn_started_at = None;
                 let _ = self.store.save_session(&tab.session);
                 completed_tabs.push((tab.session.id.clone(), tab.session.cwd.clone()));
             }
@@ -635,12 +659,27 @@ impl App {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
+            if let Some(Overlay::AgentPicker {
+                selected,
+                is_startup: true,
+            }) = &self.overlay
+                && let Some(adapter) = self.registry.all().get(*selected)
+                && adapter.info().available
+            {
+                let id = adapter.id().to_string();
+                let tab = self.active_tab_mut();
+                if tab.session.agent_id != id {
+                    tab.session.agent_id = id;
+                    tab.session.native_session_id = None;
+                    tab.session.model = None;
+                }
+            }
             self.overlay = None;
             return;
         }
 
         let mut action: Option<String> = None;
-        let mut selected_agent: Option<String> = None;
+        let mut selected_agent: Option<(String, bool)> = None;
         let mut selected_model: Option<Option<String>> = None;
         let mut refresh_models_for: Option<String> = None;
         let mut selected_session_id: Option<String> = None;
@@ -674,7 +713,10 @@ impl App {
                 }
                 _ => {}
             },
-            Some(Overlay::AgentPicker { selected }) => {
+            Some(Overlay::AgentPicker {
+                selected,
+                is_startup,
+            }) => {
                 let count = self.registry.all().len();
                 match key.code {
                     KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
@@ -685,7 +727,7 @@ impl App {
                     }
                     KeyCode::Enter => {
                         if let Some(adapter) = self.registry.all().get(*selected) {
-                            selected_agent = Some(adapter.id().to_string());
+                            selected_agent = Some((adapter.id().to_string(), *is_startup));
                         }
                     }
                     _ => {}
@@ -771,15 +813,20 @@ impl App {
             } else {
                 self.execute_slash_command(base);
             }
-        } else if let Some(agent_id) = selected_agent {
+        } else if let Some((agent_id, is_startup)) = selected_agent {
             self.overlay = None;
-            self.switch_agent(&agent_id);
+            if is_startup {
+                self.select_startup_agent(&agent_id);
+            } else {
+                self.switch_agent(&agent_id);
+            }
         } else if let Some(model_choice) = selected_model {
             self.overlay = None;
             match model_choice {
                 Some(m) => {
-                    self.active_tab_mut().session.model = Some(m.clone());
-                    self.notice = Some(format!("Model set to {m}"));
+                    let display = format_model_display(&m);
+                    self.active_tab_mut().session.model = Some(m);
+                    self.notice = Some(format!("Model set to {display}"));
                 }
                 None => {
                     self.active_tab_mut().session.model = None;
@@ -925,6 +972,7 @@ impl App {
         };
 
         tab.running = Some(adapter.spawn_turn(req));
+        tab.turn_started_at = Some(Instant::now());
         let _ = self.store.save_session(&self.tabs[self.active_tab].session);
     }
 
@@ -934,6 +982,7 @@ impl App {
             running.cancel();
         }
         tab.running = None;
+        tab.turn_started_at = None;
         tab.session.status = SessionStatus::Idle;
         self.notice = Some("Cancelled active turn".into());
     }
@@ -960,8 +1009,9 @@ impl App {
                     self.active_tab_mut().session.model = None;
                     self.notice = Some("Reset model to provider default".into());
                 } else {
+                    let display = format_model_display(arg);
                     self.active_tab_mut().session.model = Some(arg.to_string());
-                    self.notice = Some(format!("Model set to {arg}"));
+                    self.notice = Some(format!("Model set to {display}"));
                 }
             }
             "/new" => {
@@ -1066,6 +1116,24 @@ impl App {
         }
     }
 
+    fn select_startup_agent(&mut self, agent_id: &str) {
+        let Some(adapter) = self.registry.get(agent_id) else {
+            self.notice = Some(format!("Agent '{agent_id}' not found"));
+            return;
+        };
+        if !adapter.info().available {
+            self.notice = Some(format!("Agent '{agent_id}' is not installed on PATH"));
+            return;
+        }
+        let tab = self.active_tab_mut();
+        if tab.session.agent_id != adapter.id() {
+            tab.session.agent_id = adapter.id().to_string();
+            tab.session.native_session_id = None;
+            tab.session.model = None;
+        }
+        self.notice = Some(format!("Ready with {}", adapter.name()));
+    }
+
     fn switch_agent(&mut self, agent_id: &str) {
         let Some(adapter) = self.registry.get(agent_id) else {
             self.notice = Some(format!("Agent '{agent_id}' not found"));
@@ -1133,7 +1201,10 @@ impl App {
             .iter()
             .position(|a| a.id() == cur_id)
             .unwrap_or(0);
-        self.overlay = Some(Overlay::AgentPicker { selected });
+        self.overlay = Some(Overlay::AgentPicker {
+            selected,
+            is_startup: false,
+        });
     }
 
     fn open_model_picker(&mut self) {
@@ -1183,7 +1254,9 @@ pub fn filter_models<'a>(models: &'a [ModelOption], query: &str) -> Vec<&'a Mode
     models
         .iter()
         .filter(|m| {
-            m.id.to_ascii_lowercase().contains(&q) || m.label.to_ascii_lowercase().contains(&q)
+            m.id.to_ascii_lowercase().contains(&q)
+                || m.display_name.to_ascii_lowercase().contains(&q)
+                || m.label.to_ascii_lowercase().contains(&q)
         })
         .collect()
 }

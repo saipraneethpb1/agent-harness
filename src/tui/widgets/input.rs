@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::tui::app::{App, FocusPane};
 use crate::tui::theme;
@@ -10,15 +10,35 @@ use crate::tui::theme;
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let focused = app.focus == FocusPane::Input && app.overlay.is_none();
     let tab = app.active_tab_ref();
+    let agent_col = theme::agent_color(&tab.session.agent_id);
 
-    let title = format!(
-        " Prompt ({}) · Enter send · Alt+Enter newline · / commands · @ files ",
-        tab.session.agent_id
-    );
+    let mut title_spans = vec![
+        Span::raw(" "),
+        Span::styled("◆ ", Style::default().fg(agent_col)),
+        Span::styled(
+            tab.session.agent_id.clone(),
+            Style::default().fg(agent_col).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(model) = tab.session.display_model() {
+        title_spans.push(Span::styled(" · ", theme::muted_style()));
+        title_spans.push(Span::styled(
+            model,
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    title_spans.push(Span::styled(
+        " · Enter send · / commands · @ files ",
+        theme::muted_style(),
+    ));
+
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(theme::border_style(focused))
-        .title(Span::styled(title, theme::secondary_style()))
+        .title(Line::from(title_spans))
         .style(Style::default().bg(theme::BG_PANEL));
 
     let inner = block.inner(area);
@@ -76,7 +96,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 fn render_completions(frame: &mut Frame, input_area: Rect, app: &App) {
     let count = app.completions.len().min(8) as u16;
     let popup_h = count + 2;
-    let popup_w = input_area.width.min(64);
+    let popup_w = input_area.width.min(68);
     let y = input_area.y.saturating_sub(popup_h);
     let rect = Rect::new(input_area.x, y, popup_w, popup_h);
 
@@ -90,7 +110,7 @@ fn render_completions(frame: &mut Frame, input_area: Rect, app: &App) {
             let selected = i == app.completion_idx;
             let style = if selected {
                 Style::default()
-                    .fg(theme::ACCENT_CYAN)
+                    .fg(theme::ACCENT_INDIGO)
                     .bg(theme::BG_HIGHLIGHT)
                     .add_modifier(Modifier::BOLD)
             } else {
@@ -103,7 +123,8 @@ fn render_completions(frame: &mut Frame, input_area: Rect, app: &App) {
     let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::ACCENT_CYAN))
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme::ACCENT_INDIGO))
             .title(Span::styled(" Tab to insert ", theme::muted_style()))
             .style(Style::default().bg(theme::BG_PANEL)),
     );

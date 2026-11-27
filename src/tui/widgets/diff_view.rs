@@ -2,21 +2,22 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, Paragraph, Wrap};
 
 use crate::tui::app::{App, FocusPane};
 use crate::tui::theme;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let tab = app.active_tab_ref();
-    let focused = app.focus == FocusPane::Diff;
+    let focused = app.focus == FocusPane::Diff && app.overlay.is_none();
 
     let branch = tab.git.branch.as_deref().unwrap_or("no-git");
     let title = format!(" Diff · {branch} ({} files) ", tab.git.files.len());
     let outer = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(theme::border_style(focused))
-        .title(Span::styled(title, theme::title_style()))
+        .title(Span::styled(title, theme::title_style(focused)))
         .style(Style::default().bg(theme::BG_SURFACE));
 
     let inner = outer.inner(area);
@@ -59,7 +60,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 "M" => theme::ACCENT_AMBER,
                 "A" | "??" => theme::ACCENT_GREEN,
                 "D" => theme::ACCENT_RED,
-                _ => theme::ACCENT_CYAN,
+                _ => theme::ACCENT_INDIGO,
             };
             let bg = if selected {
                 theme::BG_HIGHLIGHT
@@ -82,7 +83,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                     format!("+{}", f.additions),
                     Style::default().fg(theme::ACCENT_GREEN).bg(bg),
                 ),
-                Span::raw(" "),
+                Span::styled(" ", Style::default().bg(bg)),
                 Span::styled(
                     format!("-{}", f.deletions),
                     Style::default().fg(theme::ACCENT_RED).bg(bg),
@@ -111,7 +112,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                             .fg(theme::FG_SECONDARY)
                             .add_modifier(Modifier::BOLD)
                     } else if line.starts_with("@@") {
-                        Style::default().fg(theme::ACCENT_CYAN)
+                        Style::default().fg(theme::ACCENT_INDIGO)
                     } else if line.starts_with('+') {
                         Style::default().fg(theme::ACCENT_GREEN)
                     } else if line.starts_with('-') {

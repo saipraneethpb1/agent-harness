@@ -84,6 +84,12 @@ pub async fn run_tui(mut app: App) -> Result<()> {
 
 fn draw_ui(frame: &mut ratatui::Frame, app: &App) {
     let area = frame.area();
+    frame.render_widget(
+        ratatui::widgets::Block::default()
+            .style(ratatui::style::Style::default().bg(theme::BG_SURFACE)),
+        area,
+    );
+
     let input_lines = app.input.lines().count().clamp(1, 5) as u16;
     let input_height = input_lines + 2;
 
@@ -92,6 +98,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &App) {
         .constraints([
             Constraint::Length(1),
             Constraint::Min(6),
+            Constraint::Length(2),
             Constraint::Length(input_height),
             Constraint::Length(1),
         ])
@@ -110,7 +117,8 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &App) {
         widgets::chat::render(frame, root[1], app);
     }
 
-    widgets::input::render(frame, root[2], app);
-    widgets::status_bar::render(frame, root[3], app);
+    widgets::mascot::render(frame, root[2], app);
+    widgets::input::render(frame, root[3], app);
+    widgets::status_bar::render(frame, root[4], app);
     widgets::palette::render(frame, area, app);
 }

@@ -28,20 +28,28 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 .bg(agent_col)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
+        Span::styled(" ", Style::default().bg(theme::BG_PANEL)),
     ];
 
-    if let Some(model) = &tab.session.model {
+    if let Some(model) = tab.session.display_model() {
         spans.push(Span::styled(
-            format!("{model} "),
-            Style::default().fg(theme::FG_PRIMARY),
+            format!(" {model} "),
+            Style::default()
+                .fg(theme::FG_PRIMARY)
+                .bg(theme::BG_HIGHLIGHT)
+                .add_modifier(Modifier::BOLD),
         ));
+        spans.push(Span::styled(" ", Style::default().bg(theme::BG_PANEL)));
     }
 
     spans.push(Span::styled(
-        format!("[{}] ", tab.session.mode.label()),
-        Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        format!(" {} ", tab.session.mode.label()),
+        Style::default()
+            .fg(mode_color)
+            .bg(theme::BG_ELEVATED)
+            .add_modifier(Modifier::BOLD),
     ));
+    spans.push(Span::styled(" ", Style::default().bg(theme::BG_PANEL)));
 
     if let Some(branch) = &tab.git.branch {
         let dirty = if tab.git.files.is_empty() {
@@ -51,7 +59,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         };
         spans.push(Span::styled(
             format!("⎇ {branch}{dirty} "),
-            Style::default().fg(theme::ACCENT_CYAN),
+            Style::default().fg(theme::ACCENT_INDIGO),
         ));
     }
 
@@ -64,24 +72,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             .map(|c| format!(" ${c:.3}"))
             .unwrap_or_default();
         spans.push(Span::styled(
-            format!("│ {total_tok} tok{cost} "),
+            format!("· {total_tok} tok{cost} "),
             Style::default().fg(theme::FG_SECONDARY),
         ));
     }
 
     if let Some(notice) = &app.notice {
         spans.push(Span::styled(
-            format!("│ {notice}"),
-            Style::default().fg(theme::ACCENT_AMBER),
+            "│ ",
+            Style::default().fg(theme::BORDER_NORMAL),
+        ));
+        spans.push(Span::styled(
+            notice.clone(),
+            Style::default()
+                .fg(theme::ACCENT_AMBER)
+                .add_modifier(Modifier::BOLD),
         ));
     } else if tab.session.status == SessionStatus::Running {
         spans.push(Span::styled(
-            "│ Esc cancel  Ctrl+D diff  Ctrl+O tools",
+            "│ Esc cancel · Ctrl+D diff · Ctrl+O tools",
             Style::default().fg(theme::FG_MUTED),
         ));
     } else {
         spans.push(Span::styled(
-            "│ Ctrl+K palette  Ctrl+A agent  Ctrl+D diff  Shift+Tab mode",
+            "│ Ctrl+K palette · Ctrl+A agent · Ctrl+D diff · Shift+Tab mode",
             Style::default().fg(theme::FG_MUTED),
         ));
     }
