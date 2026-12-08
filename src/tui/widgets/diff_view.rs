@@ -49,11 +49,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ])
         .split(inner);
 
+    let visible = usize::from(chunks[0].height.saturating_sub(1));
     let items: Vec<ListItem> = tab
         .git
         .files
         .iter()
         .enumerate()
+        .skip((tab.diff_selected_file + 1).saturating_sub(visible))
+        .take(visible)
         .map(|(i, f)| {
             let selected = i == tab.diff_selected_file;
             let status_color = match f.status.as_str() {
@@ -128,6 +131,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     let patch = Paragraph::new(patch_lines)
         .wrap(Wrap { trim: false })
-        .scroll((tab.diff_scroll as u16, 0));
+        .scroll((u16::try_from(tab.diff_scroll).unwrap_or(u16::MAX), 0));
     frame.render_widget(patch, chunks[1]);
 }

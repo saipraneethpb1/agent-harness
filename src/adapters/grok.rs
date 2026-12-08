@@ -66,6 +66,7 @@ impl AgentAdapter for GrokAdapter {
 
         args.extend(req.extra_args);
         args.push("-p".to_string());
+        args.push("--".to_string());
         args.push(req.prompt);
 
         let mut saw_deltas = false;

@@ -7,7 +7,7 @@ pub const BG_HIGHLIGHT: Color = Color::Rgb(30, 34, 48);
 
 pub const FG_PRIMARY: Color = Color::Rgb(236, 239, 248);
 pub const FG_SECONDARY: Color = Color::Rgb(148, 156, 178);
-pub const FG_MUTED: Color = Color::Rgb(92, 100, 122);
+pub const FG_MUTED: Color = Color::Rgb(132, 142, 162);
 
 pub const ACCENT_INDIGO: Color = Color::Rgb(129, 140, 248);
 pub const ACCENT_VIOLET: Color = Color::Rgb(167, 139, 250);
@@ -29,7 +29,17 @@ pub fn agent_color(agent_id: &str) -> Color {
         "agy" => ACCENT_TEAL,
         "opencode" => Color::Rgb(251, 191, 36),
         "pi" => Color::Rgb(244, 114, 182),
-        _ => ACCENT_INDIGO,
+        _ => {
+            // Stable pastel accents for configured providers, including across restarts.
+            let hash = agent_id.bytes().fold(2166136261u32, |hash, byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(16777619)
+            });
+            Color::Rgb(
+                128 + (hash as u8 >> 1),
+                128 + ((hash >> 8) as u8 >> 1),
+                128 + ((hash >> 16) as u8 >> 1),
+            )
+        }
     }
 }
 

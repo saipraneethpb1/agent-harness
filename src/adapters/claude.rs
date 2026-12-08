@@ -64,6 +64,7 @@ impl AgentAdapter for ClaudeAdapter {
         }
 
         args.extend(req.extra_args);
+        args.push("--".to_string());
         args.push(req.prompt);
 
         let mut saw_stream_deltas = false;

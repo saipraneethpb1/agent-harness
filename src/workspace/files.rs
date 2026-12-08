@@ -2,6 +2,9 @@ use ignore::WalkBuilder;
 use std::path::Path;
 
 pub fn list_workspace_files(root: &Path, max_files: usize) -> Vec<String> {
+    if max_files == 0 {
+        return Vec::new();
+    }
     let mut files = Vec::new();
     let walker = WalkBuilder::new(root)
         .hidden(false)

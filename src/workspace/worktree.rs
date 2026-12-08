@@ -24,6 +24,41 @@ pub async fn repo_root(cwd: &Path) -> Result<PathBuf> {
     ))
 }
 
+async fn ensure_worktree_excluded(root: &Path) -> Result<()> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-path", "info/exclude"])
+        .current_dir(root)
+        .output()
+        .await
+        .context("failed to locate git exclude file")?;
+    if !out.status.success() {
+        bail!("failed to locate git exclude file");
+    }
+    let configured = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let configured = PathBuf::from(configured);
+    let exclude = if configured.is_absolute() {
+        configured
+    } else {
+        root.join(configured)
+    };
+    if let Some(parent) = exclude.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let existing = tokio::fs::read_to_string(&exclude)
+        .await
+        .unwrap_or_default();
+    if existing.lines().any(|line| line.trim() == ".opgyre/") {
+        return Ok(());
+    }
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    tokio::fs::write(&exclude, format!("{existing}{separator}.opgyre/\n")).await?;
+    Ok(())
+}
+
 pub async fn create_worktree(cwd: &Path, name: &str) -> Result<WorktreeInfo> {
     let clean_name: String = name
         .trim()
@@ -41,6 +76,7 @@ pub async fn create_worktree(cwd: &Path, name: &str) -> Result<WorktreeInfo> {
     }
 
     let root = repo_root(cwd).await?;
+    ensure_worktree_excluded(&root).await?;
     let wt_dir = root.join(".opgyre").join("worktrees").join(&clean_name);
     if let Some(parent) = wt_dir.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -62,8 +98,13 @@ pub async fn create_worktree(cwd: &Path, name: &str) -> Result<WorktreeInfo> {
             .await
             .context("failed to attach existing worktree branch")?;
         if !out2.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            bail!("git worktree add failed: {}", err.trim());
+            let create_error = String::from_utf8_lossy(&out.stderr);
+            let attach_error = String::from_utf8_lossy(&out2.stderr);
+            bail!(
+                "git worktree add failed: {}; attaching the existing branch also failed: {}",
+                create_error.trim(),
+                attach_error.trim()
+            );
         }
     }
 
@@ -121,10 +162,15 @@ pub async fn list_worktrees(cwd: &Path) -> Result<Vec<WorktreeInfo>> {
 
 pub async fn remove_worktree(cwd: &Path, name_or_path: &str) -> Result<()> {
     let root = repo_root(cwd).await?;
-    let target = if Path::new(name_or_path).exists() {
-        PathBuf::from(name_or_path)
+    let supplied = Path::new(name_or_path);
+    let target = if supplied.is_absolute() || supplied.components().count() > 1 {
+        if supplied.is_absolute() {
+            supplied.to_path_buf()
+        } else {
+            cwd.join(supplied)
+        }
     } else {
-        root.join(".opgyre").join("worktrees").join(name_or_path)
+        root.join(".opgyre").join("worktrees").join(supplied)
     };
 
     let out = Command::new("git")
@@ -185,8 +231,16 @@ mod tests {
 
         let list = list_worktrees(p).await.unwrap();
         assert!(list.len() >= 2);
+        let exclude = std::fs::read_to_string(p.join(".git/info/exclude")).unwrap();
+        assert!(exclude.lines().any(|line| line == ".opgyre/"));
 
-        remove_worktree(p, "feat-test").await.unwrap();
+        remove_worktree(p, ".opgyre/worktrees/feat-test")
+            .await
+            .unwrap();
         assert!(!wt.path.exists());
+
+        let reattached = create_worktree(p, "feat-test").await.unwrap();
+        assert!(reattached.path.exists());
+        remove_worktree(p, "feat-test").await.unwrap();
     }
 }

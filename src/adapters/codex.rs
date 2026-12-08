@@ -29,7 +29,7 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn spawn_turn(&self, req: TurnRequest) -> RunningTurn {
-        let mut args = vec!["exec".to_string()];
+        let mut args = vec!["exec".to_string(), "--skip-git-repo-check".to_string()];
 
         if let Some(sid) = &req.native_session_id {
             args.push("resume".to_string());
@@ -45,7 +45,7 @@ impl AgentAdapter for CodexAdapter {
 
         match req.mode {
             PermissionMode::Auto => {
-                args.push("--full-auto".to_string());
+                args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
             }
             PermissionMode::Plan => {
                 args.push("-s".to_string());
@@ -59,6 +59,7 @@ impl AgentAdapter for CodexAdapter {
         }
 
         args.extend(req.extra_args);
+        args.push("--".to_string());
         args.push(req.prompt);
 
         spawn_ndjson_command(

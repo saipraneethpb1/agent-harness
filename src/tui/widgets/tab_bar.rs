@@ -8,12 +8,10 @@ use crate::core::session::SessionStatus;
 use crate::tui::app::App;
 use crate::tui::theme;
 
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let mut spans = vec![
         Span::styled(
-            " ◈ OPGYRE ",
+            " opgyre ",
             Style::default()
                 .fg(theme::BG_SURFACE)
                 .bg(theme::ACCENT_INDIGO)
@@ -21,8 +19,6 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ),
         Span::styled(" ", Style::default().bg(theme::BG_PANEL)),
     ];
-
-    let spinner_char = SPINNER[(app.tick as usize) % SPINNER.len()];
 
     for (idx, tab) in app.tabs.iter().enumerate() {
         let active = idx == app.active_tab;
@@ -34,10 +30,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         };
 
         let status_icon = match tab.session.status {
-            SessionStatus::Running => Span::styled(
-                format!("{spinner_char} "),
-                Style::default().fg(theme::ACCENT_AMBER).bg(bg),
-            ),
+            SessionStatus::Running => {
+                Span::styled("› ", Style::default().fg(theme::ACCENT_AMBER).bg(bg))
+            }
             SessionStatus::Error => {
                 Span::styled("! ", Style::default().fg(theme::ACCENT_RED).bg(bg))
             }
@@ -59,7 +54,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(Span::styled(
                 format!("{label} "),
                 Style::default()
-                    .fg(theme::FG_PRIMARY)
+                    .fg(agent_col)
                     .bg(bg)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -68,7 +63,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             spans.push(status_icon);
             spans.push(Span::styled(
                 format!("{label} "),
-                Style::default().fg(theme::FG_MUTED).bg(bg),
+                Style::default().fg(agent_col).bg(bg),
             ));
         }
         spans.push(Span::styled(

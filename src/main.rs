@@ -4,7 +4,7 @@ mod core;
 mod tui;
 mod workspace;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::collections::HashMap;
 use std::io::Write;
@@ -87,10 +87,18 @@ async fn main() -> Result<()> {
         Some(p) => p,
         None => std::env::current_dir()?,
     };
+    cwd = cwd
+        .canonicalize()
+        .with_context(|| format!("working directory {} is not accessible", cwd.display()))?;
 
     let config = Config::load(&cwd)?;
 
-    if let Some(wt_name) = &cli.worktree {
+    if let Some(wt_name) = &cli.worktree
+        && matches!(
+            &cli.command,
+            None | Some(Commands::Run { .. }) | Some(Commands::Resume { .. })
+        )
+    {
         let wt = create_worktree(&cwd, wt_name).await?;
         cwd = wt.path;
     }
@@ -152,7 +160,8 @@ async fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("no local coding agents detected on PATH"))?,
             };
 
-            let perm_mode = PermissionMode::parse(&mode).unwrap_or(PermissionMode::Auto);
+            let perm_mode = PermissionMode::parse(&mode)
+                .ok_or_else(|| anyhow::anyhow!("invalid permission mode '{mode}'"))?;
             let override_cfg = config.agent_overrides.get(adapter.id()).cloned();
             let req = TurnRequest {
                 prompt: prompt_str,
@@ -172,6 +181,7 @@ async fn main() -> Result<()> {
             let mut running = adapter.spawn_turn(req);
             let mut stdout = std::io::stdout();
             let mut printed_any = false;
+            let mut turn_error = None;
             while let Some(ev) = running.rx.recv().await {
                 match ev {
                     AgentEvent::TextDelta(t) => {
@@ -188,6 +198,7 @@ async fn main() -> Result<()> {
                     }
                     AgentEvent::Error(e) => {
                         eprintln!("[error] {e}");
+                        turn_error = Some(e);
                     }
                     AgentEvent::TurnComplete { final_text, .. } => {
                         if !printed_any && let Some(ft) = final_text {
@@ -199,21 +210,41 @@ async fn main() -> Result<()> {
                     _ => {}
                 }
             }
+            if let Some(error) = turn_error {
+                bail!(error);
+            }
             Ok(())
         }
         Some(Commands::Resume { id }) => {
             let store = Store::open(&Config::db_path())?;
-            let session = if let Some(prefix) = id {
-                store.load_session(&prefix)?
+            let mut session = if let Some(prefix) = id {
+                store.load_session(&prefix)?.ok_or_else(|| {
+                    anyhow::anyhow!("no saved session matches ID prefix '{prefix}'")
+                })?
             } else {
                 let latest = store.list_sessions(1)?;
                 match latest.first() {
-                    Some(s) => store.load_session(&s.id)?,
-                    None => None,
+                    Some(s) => store
+                        .load_session(&s.id)?
+                        .ok_or_else(|| anyhow::anyhow!("failed to load the most recent session"))?,
+                    None => bail!("no saved sessions to resume"),
                 }
             };
+            if cli.worktree.is_some() {
+                session.cwd = cwd.clone();
+                session.native_session_id = None;
+                session.worktree_branch = None;
+            }
             let registry = Arc::new(discover_agents(&config).await);
-            let app = App::new(config, registry, store, cwd, cli.agent, cli.model, session);
+            let app = App::new(
+                config,
+                registry,
+                store,
+                cwd,
+                cli.agent,
+                cli.model,
+                Some(session),
+            );
             tui::run_tui(app).await
         }
         Some(Commands::Worktree { action }) => match action {

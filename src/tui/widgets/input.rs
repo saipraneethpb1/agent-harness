@@ -2,19 +2,64 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use crate::tui::app::{App, FocusPane};
 use crate::tui::theme;
 
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub struct DraftLayout<'a> {
+    pub rows: Vec<&'a str>,
+    cursor: (usize, usize),
+}
+
+impl<'a> DraftLayout<'a> {
+    pub fn new(text: &'a str, cursor: usize, width: u16) -> Self {
+        let width = usize::from(width.max(1));
+        let mut rows = Vec::new();
+        let (mut start, mut col) = (0, 0);
+        let mut position = (0, 0);
+        for (idx, glyph) in text.grapheme_indices(true) {
+            let cells = glyph.width();
+            if glyph != "\n" && col > 0 && col + cells > width {
+                rows.push(&text[start..idx]);
+                start = idx;
+                col = 0;
+            }
+            if (idx..idx + glyph.len()).contains(&cursor) {
+                position = (rows.len(), col.min(width - 1));
+            }
+            if glyph == "\n" {
+                rows.push(&text[start..idx]);
+                start = idx + 1;
+                col = 0;
+            } else {
+                col += cells;
+            }
+        }
+        rows.push(&text[start..]);
+        if cursor == text.len() {
+            if col >= width {
+                rows.push("");
+                col = 0;
+            }
+            position = (rows.len() - 1, col);
+        }
+        Self {
+            rows,
+            cursor: position,
+        }
+    }
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &App, draft: DraftLayout<'_>) {
     let focused = app.focus == FocusPane::Input && app.overlay.is_none();
     let tab = app.active_tab_ref();
     let agent_col = theme::agent_color(&tab.session.agent_id);
 
     let mut title_spans = vec![
         Span::raw(" "),
-        Span::styled("◆ ", Style::default().fg(agent_col)),
         Span::styled(
             tab.session.agent_id.clone(),
             Style::default().fg(agent_col).add_modifier(Modifier::BOLD),
@@ -30,62 +75,46 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ));
     }
     title_spans.push(Span::styled(
-        " · Enter send · / commands · @ files ",
+        "   Enter send · Alt+Enter newline ",
         theme::muted_style(),
     ));
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(theme::border_style(focused))
+        .border_style(if focused {
+            Style::default().fg(agent_col)
+        } else {
+            theme::border_style(false)
+        })
         .title(Line::from(title_spans))
         .style(Style::default().bg(theme::BG_PANEL));
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let text = if app.input.is_empty() {
-        Line::from(Span::styled(
-            "Ask your coding agent anything, or type /help ...",
-            theme::muted_style(),
-        ))
+    if inner.is_empty() {
+        return;
+    }
+    let (row, col) = draft.cursor;
+    let first = (row + 1).saturating_sub(usize::from(inner.height));
+    if app.input.is_empty() {
+        frame.render_widget(Span::styled("Write a prompt…", theme::muted_style()), inner);
     } else {
-        Line::from(Span::styled(
-            app.input.clone(),
-            Style::default().fg(theme::FG_PRIMARY),
-        ))
-    };
-
-    let paragraph = if app.input.contains('\n') {
-        let lines: Vec<Line<'static>> = app
-            .input
-            .split('\n')
-            .map(|l| {
-                Line::from(Span::styled(
-                    l.to_string(),
-                    Style::default().fg(theme::FG_PRIMARY),
-                ))
-            })
+        let lines: Vec<_> = draft
+            .rows
+            .iter()
+            .skip(first)
+            .take(inner.height.into())
+            .map(|line| Line::raw(*line))
             .collect();
-        Paragraph::new(lines).wrap(Wrap { trim: false })
-    } else {
-        Paragraph::new(text).wrap(Wrap { trim: false })
-    };
-
-    frame.render_widget(paragraph, inner);
-
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(theme::FG_PRIMARY)),
+            inner,
+        );
+    }
     if focused {
-        let before_cursor = &app.input[..app.cursor.min(app.input.len())];
-        let lines_before: Vec<&str> = before_cursor.split('\n').collect();
-        let row = (lines_before.len().saturating_sub(1)) as u16;
-        let col = lines_before.last().map(|s| s.chars().count()).unwrap_or(0) as u16;
-        let cx = inner
-            .x
-            .saturating_add(col.min(inner.width.saturating_sub(1)));
-        let cy = inner
-            .y
-            .saturating_add(row.min(inner.height.saturating_sub(1)));
-        frame.set_cursor_position((cx, cy));
+        frame.set_cursor_position((inner.x + col as u16, inner.y + (row - first) as u16));
     }
 
     if !app.completions.is_empty() && focused {
@@ -129,4 +158,17 @@ fn render_completions(frame: &mut Frame, input_area: Rect, app: &App) {
             .style(Style::default().bg(theme::BG_PANEL)),
     );
     frame.render_widget(list, rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cursor_follows_wide_and_combining_text_across_wraps() {
+        let text = "ab界e\u{301}\nx";
+        let draft = DraftLayout::new(text, "ab界".len(), 3);
+        assert_eq!(draft.rows, ["ab", "界e\u{301}", "x"]);
+        assert_eq!(draft.cursor, (1, 2));
+        assert_eq!(DraftLayout::new("abc", 3, 3).cursor, (1, 0));
+    }
 }

@@ -51,6 +51,7 @@ impl AgentAdapter for OpenCodeAdapter {
         }
 
         args.extend(req.extra_args);
+        args.push("--".to_string());
         args.push(req.prompt);
 
         spawn_ndjson_command(

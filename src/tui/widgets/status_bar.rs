@@ -11,7 +11,6 @@ use crate::tui::theme;
 
 pub fn render(frame: &mut Frame, area: Rect, app: &App) {
     let tab = app.active_tab_ref();
-    let agent_col = theme::agent_color(&tab.session.agent_id);
 
     let mode_color = match tab.session.mode {
         PermissionMode::Auto => theme::ACCENT_GREEN,
@@ -20,28 +19,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         PermissionMode::Default => theme::FG_SECONDARY,
     };
 
-    let mut spans = vec![
-        Span::styled(
-            format!(" {} ", tab.session.agent_id),
-            Style::default()
-                .fg(theme::BG_SURFACE)
-                .bg(agent_col)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ", Style::default().bg(theme::BG_PANEL)),
-    ];
-
-    if let Some(model) = tab.session.display_model() {
-        spans.push(Span::styled(
-            format!(" {model} "),
-            Style::default()
-                .fg(theme::FG_PRIMARY)
-                .bg(theme::BG_HIGHLIGHT)
-                .add_modifier(Modifier::BOLD),
-        ));
-        spans.push(Span::styled(" ", Style::default().bg(theme::BG_PANEL)));
-    }
-
+    let mut spans = Vec::new();
     spans.push(Span::styled(
         format!(" {} ", tab.session.mode.label()),
         Style::default()
@@ -90,7 +68,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
         ));
     } else if tab.session.status == SessionStatus::Running {
         spans.push(Span::styled(
-            "│ Esc cancel · Ctrl+D diff · Ctrl+O tools",
+            "│ Ctrl+O tool details · Ctrl+D diff",
             Style::default().fg(theme::FG_MUTED),
         ));
     } else {

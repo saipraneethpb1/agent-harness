@@ -68,6 +68,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             let list_items: Vec<ListItem> = items
                 .iter()
                 .enumerate()
+                .skip((selected + 1).saturating_sub(chunks[1].height as usize))
+                .take(chunks[1].height as usize)
                 .map(|(i, (cmd, desc))| {
                     let sel = i == *selected;
                     let bg = if sel {
@@ -112,9 +114,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             is_startup,
         } => {
             let title = if *is_startup {
-                " ◈ OPGYRE "
+                " Choose a provider "
             } else {
-                " Switch Local Agent "
+                " Switch provider "
             };
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -127,53 +129,16 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(if *is_startup { 3 } else { 2 }),
-                    Constraint::Min(3),
-                    Constraint::Length(1),
-                ])
+                .constraints([Constraint::Min(3), Constraint::Length(1)])
                 .split(inner);
-
-            if *is_startup {
-                let header = Paragraph::new(vec![
-                    Line::from(vec![
-                        Span::styled(
-                            "  Select a local coding agent",
-                            Style::default()
-                                .fg(theme::FG_PRIMARY)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled("  ·  local subscriptions", theme::muted_style()),
-                    ]),
-                    Line::from(Span::styled(
-                        "  Pick which installed CLI agent to launch for this workspace.",
-                        theme::secondary_style(),
-                    )),
-                ])
-                .block(
-                    Block::default()
-                        .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(theme::BORDER_NORMAL)),
-                );
-                frame.render_widget(header, chunks[0]);
-            } else {
-                let header = Paragraph::new(Line::from(Span::styled(
-                    "  Choose an installed local coding agent for the active tab.",
-                    theme::secondary_style(),
-                )))
-                .block(
-                    Block::default()
-                        .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(theme::BORDER_NORMAL)),
-                );
-                frame.render_widget(header, chunks[0]);
-            }
 
             let items: Vec<ListItem> = app
                 .registry
                 .all()
                 .iter()
                 .enumerate()
+                .skip((selected + 1).saturating_sub(chunks[0].height as usize))
+                .take(chunks[0].height as usize)
                 .map(|(i, a)| {
                     let info = a.info();
                     let sel = i == *selected;
@@ -189,11 +154,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                     } else {
                         theme::FG_MUTED
                     };
-                    let id_col = if info.available {
-                        theme::FG_PRIMARY
-                    } else {
-                        theme::FG_MUTED
-                    };
+                    let id_col = theme::agent_color(&info.id);
                     let ver = info.version.as_deref().unwrap_or(if info.available {
                         "ready"
                     } else {
@@ -229,14 +190,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                     ]))
                 })
                 .collect();
-            frame.render_widget(List::new(items), chunks[1]);
+            frame.render_widget(List::new(items), chunks[0]);
 
             let footer_hint = if *is_startup {
                 "↑/↓ select · Enter launch · Esc dismiss"
             } else {
                 "↑/↓ select · Enter switch · Esc close"
             };
-            render_footer(frame, chunks[2], footer_hint);
+            render_footer(frame, chunks[1], footer_hint);
         }
         Overlay::ModelPicker {
             agent_id,
@@ -249,8 +210,11 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             let block = Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(theme::ACCENT_INDIGO))
-                .title(Span::styled(title, theme::modal_title_style()))
+                .border_style(Style::default().fg(theme::agent_color(agent_id)))
+                .title(Span::styled(
+                    title,
+                    theme::modal_title_style().fg(theme::agent_color(agent_id)),
+                ))
                 .style(Style::default().bg(theme::BG_PANEL));
             let inner = block.inner(popup);
             frame.render_widget(block, popup);
@@ -273,7 +237,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(query.clone(), Style::default().fg(theme::FG_PRIMARY))
             };
             let search = Paragraph::new(Line::from(vec![
-                Span::styled(" / ", Style::default().fg(theme::ACCENT_INDIGO)),
+                Span::styled(" / ", Style::default().fg(theme::agent_color(agent_id))),
                 search_text,
             ]))
             .block(
@@ -349,7 +313,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                     let mut row = vec![
                         Span::styled(
                             format!(" {cursor_mark} "),
-                            Style::default().fg(theme::ACCENT_INDIGO).bg(bg),
+                            Style::default().fg(theme::agent_color(agent_id)).bg(bg),
                         ),
                         Span::styled(
                             format!("{active_dot} "),
@@ -414,6 +378,8 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             let items: Vec<ListItem> = sessions
                 .iter()
                 .enumerate()
+                .skip((selected + 1).saturating_sub(chunks[0].height as usize))
+                .take(chunks[0].height as usize)
                 .map(|(i, s)| {
                     let sel = i == *selected;
                     let bg = if sel {

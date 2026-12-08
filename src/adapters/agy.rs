@@ -59,6 +59,7 @@ impl AgentAdapter for AgyAdapter {
         }
 
         args.extend(req.extra_args);
+        args.push("--".to_string());
         args.push(req.prompt);
 
         let mut saw_deltas = false;

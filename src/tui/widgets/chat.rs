@@ -4,14 +4,12 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
-use crate::core::session::{Role, SessionStatus, ToolStatus};
+use crate::core::session::{Role, ToolStatus};
 use crate::tui::app::{App, FocusPane};
 use crate::tui::markdown::render_markdown;
 use crate::tui::theme;
 
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-pub fn render(frame: &mut Frame, area: Rect, app: &App) {
+pub fn render(frame: &mut Frame, area: Rect, app: &App) -> usize {
     let tab = app.active_tab_ref();
     let focused = app.focus == FocusPane::Chat && app.overlay.is_none();
 
@@ -28,13 +26,18 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
     if tab.session.messages.is_empty() {
         render_welcome(frame, inner, app);
-        return;
+        return 0;
     }
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let spinner = SPINNER[(app.tick as usize) % SPINNER.len()];
-
-    for msg in &tab.session.messages {
+    if inner.is_empty() {
+        return 0;
+    }
+    let mut chunks = Vec::new();
+    let mut total_lines = 0usize;
+    let visible_height = usize::from(inner.height);
+    let offset = if tab.auto_scroll { 0 } else { tab.chat_scroll };
+    for msg in tab.session.messages.iter().rev() {
+        let mut lines = Vec::new();
         match msg.role {
             Role::User => {
                 lines.push(Line::from(vec![
@@ -61,17 +64,24 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                 lines.push(Line::from(vec![
                     Span::styled("   ℹ ", Style::default().fg(theme::ACCENT_AMBER)),
                     Span::styled(
-                        msg.content.clone(),
-                        Style::default().fg(theme::FG_SECONDARY),
+                        msg.content.lines().next().unwrap_or_default(),
+                        theme::secondary_style(),
                     ),
                 ]));
+                lines.extend(
+                    msg.content
+                        .lines()
+                        .skip(1)
+                        .map(|line| Line::styled(format!("     {line}"), theme::secondary_style())),
+                );
                 lines.push(Line::raw(""));
             }
             Role::Assistant => {
-                let agent_col = theme::agent_color(&tab.session.agent_id);
+                let agent_id = msg.agent_id.as_deref().unwrap_or(&tab.session.agent_id);
+                let agent_col = theme::agent_color(agent_id);
                 let mut header = vec![
                     Span::styled(
-                        format!(" ◆ {} ", tab.session.agent_id),
+                        format!(" {agent_id} "),
                         Style::default().fg(agent_col).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
@@ -79,7 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                         theme::muted_style(),
                     ),
                 ];
-                if let Some(m) = tab.session.display_model() {
+                if let Some(m) = &msg.model {
                     header.push(Span::styled(format!(" · {m}"), theme::muted_style()));
                 }
                 lines.push(Line::from(header));
@@ -118,7 +128,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
 
                 for tc in &msg.tool_calls {
                     let (icon, color) = match tc.status {
-                        ToolStatus::Running => (spinner, theme::ACCENT_AMBER),
+                        ToolStatus::Running => ("›", theme::ACCENT_AMBER),
                         ToolStatus::Success => ("✓", theme::ACCENT_GREEN),
                         ToolStatus::Error => ("✗", theme::ACCENT_RED),
                     };
@@ -159,136 +169,61 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
                         indented.extend(md_line.spans);
                         lines.push(Line::from(indented));
                     }
-                } else if tab.session.status == SessionStatus::Running {
-                    lines.push(Line::from(Span::styled(
-                        format!("   {spinner} working..."),
-                        Style::default().fg(theme::ACCENT_AMBER),
-                    )));
                 }
                 lines.push(Line::raw(""));
             }
         }
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let rows = paragraph.line_count(inner.width);
+        total_lines += rows;
+        chunks.push((paragraph, rows));
+        if total_lines >= visible_height.saturating_add(offset) {
+            break;
+        }
     }
 
-    let total_lines = lines.len();
-    let visible_height = inner.height as usize;
     let max_scroll = total_lines.saturating_sub(visible_height);
-    let scroll = if tab.auto_scroll {
-        max_scroll
-    } else {
-        tab.chat_scroll.min(max_scroll)
-    };
-
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .scroll((scroll as u16, 0));
-
-    frame.render_widget(paragraph, inner);
+    let mut skip = max_scroll.saturating_sub(offset);
+    let mut viewport = inner;
+    for (paragraph, rows) in chunks.into_iter().rev() {
+        if skip >= rows {
+            skip -= rows;
+            continue;
+        }
+        let height = (rows - skip).min(usize::from(viewport.height)) as u16;
+        frame.render_widget(
+            paragraph.scroll((u16::try_from(skip).unwrap_or(u16::MAX), 0)),
+            Rect { height, ..viewport },
+        );
+        viewport.y += height;
+        viewport.height -= height;
+        skip = 0;
+        if viewport.is_empty() {
+            break;
+        }
+    }
+    offset.min(max_scroll)
 }
 
 fn render_welcome(frame: &mut Frame, area: Rect, app: &App) {
     let tab = app.active_tab_ref();
-    let active_col = theme::agent_color(&tab.session.agent_id);
-
-    let mut lines = vec![
+    let accent = Style::default().fg(theme::agent_color(&tab.session.agent_id));
+    let lines = vec![
         Line::raw(""),
         Line::from(vec![
-            Span::raw("   "),
-            Span::styled(
-                "◈ OPGYRE",
-                Style::default()
-                    .fg(theme::ACCENT_INDIGO)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  ·  ", theme::muted_style()),
-            Span::styled(
-                "Multi-Agent Coding Harness",
-                Style::default().fg(theme::FG_PRIMARY),
-            ),
+            Span::raw("  "),
+            Span::styled(&tab.session.agent_id, accent.add_modifier(Modifier::BOLD)),
+            Span::styled("   New conversation", theme::secondary_style()),
         ]),
+        Line::raw(""),
         Line::from(Span::styled(
-            "   Fast terminal-first workspace for your local coding subscriptions.",
+            "  Describe a change or ask about this workspace.",
             theme::secondary_style(),
         )),
-        Line::raw(""),
-        Line::from(vec![
-            Span::styled("   Active: ", theme::muted_style()),
-            Span::styled(
-                format!("● {}", tab.session.agent_id),
-                Style::default().fg(active_col).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                tab.session
-                    .display_model()
-                    .map(|m| format!("  ·  {m}"))
-                    .unwrap_or_else(|| "  ·  Provider default".to_string()),
-                theme::secondary_style(),
-            ),
-        ]),
-        Line::raw(""),
         Line::from(Span::styled(
-            "   LOCAL AGENTS",
-            Style::default()
-                .fg(theme::FG_MUTED)
-                .add_modifier(Modifier::BOLD),
+            "  @  Reference a file     /  Browse commands",
+            theme::muted_style(),
         )),
     ];
-
-    for adapter in app.registry.all() {
-        let info = adapter.info();
-        if info.available {
-            let ver = info.version.as_deref().unwrap_or("ready");
-            lines.push(Line::from(vec![
-                Span::styled("     ● ", Style::default().fg(theme::agent_color(&info.id))),
-                Span::styled(
-                    format!("{:<10}", info.id),
-                    Style::default()
-                        .fg(theme::FG_PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(" {:<18}", info.name),
-                    Style::default().fg(theme::FG_SECONDARY),
-                ),
-                Span::styled(format!(" {ver}"), theme::muted_style()),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled("     ○ ", theme::muted_style()),
-                Span::styled(format!("{:<10}", info.id), theme::muted_style()),
-                Span::styled(" not installed", theme::muted_style()),
-            ]));
-        }
-    }
-
-    lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled(
-        "   SHORTCUTS & COMMANDS",
-        Style::default()
-            .fg(theme::FG_MUTED)
-            .add_modifier(Modifier::BOLD),
-    )));
-    for (key, desc) in [
-        ("Ctrl+A  /agent", "Switch local agent subscription"),
-        ("/model", "Pick a versioned model for the active agent"),
-        ("Ctrl+T  /new", "Open a parallel session tab"),
-        ("/worktree <name>", "Isolate session in a git worktree"),
-        (
-            "/handoff <agent>",
-            "Hand off context + git diff to another agent",
-        ),
-        ("Ctrl+D  /diff", "Toggle live git diff viewer"),
-        ("@file   Ctrl+K", "Fuzzy-mention files · Command palette"),
-    ] {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("     {:<20}", key),
-                Style::default().fg(theme::ACCENT_INDIGO),
-            ),
-            Span::styled(desc, theme::secondary_style()),
-        ]));
-    }
-
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }

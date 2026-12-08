@@ -55,8 +55,14 @@ pub enum BgMessage {
         path: PathBuf,
         branch: Option<String>,
     },
-    WorktreeError(String),
-    FilesIndexed(Vec<String>),
+    WorktreeError {
+        tab_id: String,
+        error: String,
+    },
+    FilesIndexed {
+        tab_id: String,
+        files: Vec<String>,
+    },
     ModelsLoaded {
         agent_id: String,
         models: Vec<ModelOption>,
@@ -67,11 +73,15 @@ pub struct SessionTab {
     pub session: Session,
     pub running: Option<RunningTurn>,
     pub turn_started_at: Option<Instant>,
+    pub worktree_pending: bool,
     pub git: GitSnapshot,
     pub chat_scroll: usize,
     pub auto_scroll: bool,
     pub diff_selected_file: usize,
     pub diff_scroll: usize,
+    pub workspace_files: Vec<String>,
+    draft: String,
+    draft_cursor: usize,
 }
 
 impl SessionTab {
@@ -80,11 +90,15 @@ impl SessionTab {
             session,
             running: None,
             turn_started_at: None,
+            worktree_pending: false,
             git: GitSnapshot::default(),
             chat_scroll: 0,
             auto_scroll: true,
             diff_selected_file: 0,
             diff_scroll: 0,
+            workspace_files: Vec::new(),
+            draft: String::new(),
+            draft_cursor: 0,
         }
     }
 }
@@ -132,7 +146,6 @@ pub struct App {
     pub history_idx: Option<usize>,
     pub completions: Vec<String>,
     pub completion_idx: usize,
-    pub workspace_files: Vec<String>,
     pub model_cache: HashMap<String, Vec<ModelOption>>,
     pub overlay: Option<Overlay>,
     pub notice: Option<String>,
@@ -158,7 +171,15 @@ impl App {
         let show_startup_picker =
             resumed_session.is_none() && initial_agent.is_none() && config.default_agent.is_none();
 
-        let first_session = if let Some(sess) = resumed_session {
+        let first_session = if let Some(mut sess) = resumed_session {
+            if let Some(agent_id) = initial_agent {
+                sess.agent_id = agent_id;
+                sess.native_session_id = None;
+                sess.model = None;
+            }
+            if let Some(model) = initial_model {
+                sess.model = Some(model);
+            }
             sess
         } else {
             let agent_id = initial_agent
@@ -204,7 +225,6 @@ impl App {
             history_idx: None,
             completions: Vec::new(),
             completion_idx: 0,
-            workspace_files: Vec::new(),
             model_cache: HashMap::new(),
             overlay: initial_overlay,
             notice: None,
@@ -214,8 +234,8 @@ impl App {
             bg_rx,
         };
 
-        app.spawn_git_refresh(first_tab_id, first_cwd);
-        app.spawn_file_index(cwd);
+        app.spawn_git_refresh(first_tab_id.clone(), first_cwd.clone());
+        app.spawn_file_index(first_tab_id, first_cwd);
         app
     }
 
@@ -235,78 +255,109 @@ impl App {
         });
     }
 
-    pub fn spawn_file_index(&self, cwd: PathBuf) {
+    pub fn spawn_file_index(&self, tab_id: String, cwd: PathBuf) {
         let tx = self.bg_tx.clone();
         tokio::task::spawn_blocking(move || {
             let files = list_workspace_files(&cwd, 5000);
-            let _ = tx.send(BgMessage::FilesIndexed(files));
+            let _ = tx.send(BgMessage::FilesIndexed { tab_id, files });
         });
+    }
+
+    pub fn apply_background(&mut self, msg: BgMessage) {
+        match msg {
+            BgMessage::GitRefreshed { tab_id, snapshot } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
+                    tab.git = snapshot;
+                    if tab.diff_selected_file >= tab.git.files.len() {
+                        tab.diff_selected_file = 0;
+                    }
+                }
+            }
+            BgMessage::WorktreeCreated {
+                tab_id,
+                path,
+                branch,
+            } => {
+                let mut switched = false;
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
+                    tab.worktree_pending = false;
+                    tab.session.cwd = path.clone();
+                    tab.session.worktree_branch = branch.clone();
+                    tab.session.native_session_id = None;
+                    tab.session.push_system_message(format!(
+                        "Switched tab to isolated git worktree: {} ({})",
+                        path.display(),
+                        branch.as_deref().unwrap_or("detached")
+                    ));
+                    let _ = self.store.save_session(&tab.session);
+                    self.notice = Some(format!("Worktree ready: {}", path.display()));
+                    switched = true;
+                }
+                if switched {
+                    self.spawn_git_refresh(tab_id.clone(), path.clone());
+                    self.spawn_file_index(tab_id, path);
+                }
+            }
+            BgMessage::WorktreeError { tab_id, error } => {
+                self.notice = Some(error.clone());
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
+                    tab.worktree_pending = false;
+                    tab.session
+                        .push_system_message(format!("Worktree error: {error}"));
+                }
+            }
+            BgMessage::FilesIndexed { tab_id, files } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
+                    tab.workspace_files = files;
+                }
+            }
+            BgMessage::ModelsLoaded { agent_id, models } => {
+                self.model_cache.insert(agent_id.clone(), models.clone());
+                if let Some(Overlay::ModelPicker {
+                    agent_id: open_id,
+                    models: open_models,
+                    loading,
+                    selected,
+                    ..
+                }) = &mut self.overlay
+                    && *open_id == agent_id
+                {
+                    *open_models = models;
+                    *loading = false;
+                    *selected = 0;
+                }
+            }
+        }
     }
 
     pub fn poll_background(&mut self) {
         while let Ok(msg) = self.bg_rx.try_recv() {
-            match msg {
-                BgMessage::GitRefreshed { tab_id, snapshot } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
-                        tab.git = snapshot;
-                        if tab.diff_selected_file >= tab.git.files.len() {
-                            tab.diff_selected_file = 0;
-                        }
-                    }
-                }
-                BgMessage::WorktreeCreated {
-                    tab_id,
-                    path,
-                    branch,
-                } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.session.id == tab_id) {
-                        tab.session.cwd = path.clone();
-                        tab.session.worktree_branch = branch.clone();
-                        tab.session.native_session_id = None;
-                        tab.session.push_system_message(format!(
-                            "Switched tab to isolated git worktree: {} ({})",
-                            path.display(),
-                            branch.as_deref().unwrap_or("detached")
-                        ));
-                        let _ = self.store.save_session(&tab.session);
-                        self.notice = Some(format!("Worktree ready: {}", path.display()));
-                    }
-                    self.spawn_git_refresh(tab_id, path.clone());
-                    self.spawn_file_index(path);
-                }
-                BgMessage::WorktreeError(err) => {
-                    self.notice = Some(err.clone());
-                    self.active_tab_mut()
-                        .session
-                        .push_system_message(format!("Worktree error: {err}"));
-                }
-                BgMessage::FilesIndexed(files) => {
-                    self.workspace_files = files;
-                }
-                BgMessage::ModelsLoaded { agent_id, models } => {
-                    self.model_cache.insert(agent_id.clone(), models.clone());
-                    if let Some(Overlay::ModelPicker {
-                        agent_id: open_id,
-                        models: open_models,
-                        loading,
-                        selected,
-                        ..
-                    }) = &mut self.overlay
-                        && *open_id == agent_id
-                    {
-                        *open_models = models;
-                        *loading = false;
-                        *selected = 0;
-                    }
-                }
-            }
+            self.apply_background(msg);
         }
-
         let mut completed_tabs: Vec<(String, PathBuf)> = Vec::new();
         for tab in &mut self.tabs {
             let mut finished = false;
             if let Some(running) = &mut tab.running {
-                while let Ok(ev) = running.rx.try_recv() {
+                loop {
+                    let ev = match running.rx.try_recv() {
+                        Ok(ev) => ev,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            if !finished {
+                                if tab.session.status != SessionStatus::Error {
+                                    tab.session.apply_event(AgentEvent::Error(
+                                        "Provider disconnected before completing the turn".into(),
+                                    ));
+                                }
+                                tab.session.apply_event(AgentEvent::TurnComplete {
+                                    final_text: None,
+                                    usage: None,
+                                });
+                                finished = true;
+                            }
+                            break;
+                        }
+                    };
                     if matches!(ev, AgentEvent::TurnComplete { .. } | AgentEvent::Error(_)) {
                         tab.turn_started_at = None;
                     }
@@ -329,15 +380,6 @@ impl App {
         }
     }
 
-    pub fn on_tick(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
-        if self.tick.is_multiple_of(80) {
-            let tid = self.active_tab_ref().session.id.clone();
-            let cwd = self.active_tab_ref().session.cwd.clone();
-            self.spawn_git_refresh(tid, cwd);
-        }
-    }
-
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         match mouse.kind {
             MouseEventKind::ScrollUp => {
@@ -347,7 +389,7 @@ impl App {
                 } else {
                     let tab = self.active_tab_mut();
                     tab.auto_scroll = false;
-                    tab.chat_scroll = tab.chat_scroll.saturating_sub(3);
+                    tab.chat_scroll = tab.chat_scroll.saturating_add(3);
                 }
             }
             MouseEventKind::ScrollDown => {
@@ -356,7 +398,7 @@ impl App {
                     tab.diff_scroll = tab.diff_scroll.saturating_add(3);
                 } else {
                     let tab = self.active_tab_mut();
-                    tab.chat_scroll = tab.chat_scroll.saturating_add(3);
+                    tab.chat_scroll = tab.chat_scroll.saturating_sub(3);
                 }
             }
             _ => {}
@@ -378,7 +420,7 @@ impl App {
                     return;
                 }
                 KeyCode::Char('c') => {
-                    if self.active_tab_ref().session.status == SessionStatus::Running {
+                    if self.active_tab_ref().running.is_some() {
                         self.cancel_active_turn();
                     } else if !self.input.is_empty() {
                         self.input.clear();
@@ -429,7 +471,7 @@ impl App {
                 KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                     let idx = (c as u8 - b'1') as usize;
                     if idx < self.tabs.len() {
-                        self.active_tab = idx;
+                        self.select_tab(idx);
                     }
                     return;
                 }
@@ -441,13 +483,13 @@ impl App {
             match key.code {
                 KeyCode::Left => {
                     if self.active_tab > 0 {
-                        self.active_tab -= 1;
+                        self.select_tab(self.active_tab - 1);
                     }
                     return;
                 }
                 KeyCode::Right => {
                     if self.active_tab + 1 < self.tabs.len() {
-                        self.active_tab += 1;
+                        self.select_tab(self.active_tab + 1);
                     }
                     return;
                 }
@@ -471,7 +513,7 @@ impl App {
             KeyCode::Esc => {
                 if !self.completions.is_empty() {
                     self.completions.clear();
-                } else if self.active_tab_ref().session.status == SessionStatus::Running {
+                } else if self.active_tab_ref().running.is_some() {
                     self.cancel_active_turn();
                 } else if self.focus != FocusPane::Input {
                     self.focus = FocusPane::Input;
@@ -499,12 +541,12 @@ impl App {
             KeyCode::PageUp => {
                 let tab = self.active_tab_mut();
                 tab.auto_scroll = false;
-                tab.chat_scroll = tab.chat_scroll.saturating_sub(12);
+                tab.chat_scroll = tab.chat_scroll.saturating_add(12);
                 return;
             }
             KeyCode::PageDown => {
                 let tab = self.active_tab_mut();
-                tab.chat_scroll = tab.chat_scroll.saturating_add(12);
+                tab.chat_scroll = tab.chat_scroll.saturating_sub(12);
                 return;
             }
             _ => {}
@@ -604,18 +646,19 @@ impl App {
         let tab = self.active_tab_mut();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
-                tab.chat_scroll = tab.chat_scroll.saturating_add(2);
+                tab.chat_scroll = tab.chat_scroll.saturating_sub(2);
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 tab.auto_scroll = false;
-                tab.chat_scroll = tab.chat_scroll.saturating_sub(2);
+                tab.chat_scroll = tab.chat_scroll.saturating_add(2);
             }
             KeyCode::Char('G') => {
                 tab.auto_scroll = true;
+                tab.chat_scroll = 0;
             }
             KeyCode::Char('g') => {
                 tab.auto_scroll = false;
-                tab.chat_scroll = 0;
+                tab.chat_scroll = usize::MAX;
             }
             KeyCode::Char('i') => {
                 self.focus = FocusPane::Input;
@@ -659,21 +702,6 @@ impl App {
 
     fn handle_overlay_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
-            if let Some(Overlay::AgentPicker {
-                selected,
-                is_startup: true,
-            }) = &self.overlay
-                && let Some(adapter) = self.registry.all().get(*selected)
-                && adapter.info().available
-            {
-                let id = adapter.id().to_string();
-                let tab = self.active_tab_mut();
-                if tab.session.agent_id != id {
-                    tab.session.agent_id = id;
-                    tab.session.native_session_id = None;
-                    tab.session.model = None;
-                }
-            }
             self.overlay = None;
             return;
         }
@@ -835,13 +863,31 @@ impl App {
             }
         } else if let Some(sid) = selected_session_id {
             self.overlay = None;
-            if let Ok(Some(sess)) = self.store.load_session(&sid) {
-                let tid = sess.id.clone();
-                let cwd = sess.cwd.clone();
-                self.tabs.push(SessionTab::new(sess));
-                self.active_tab = self.tabs.len() - 1;
-                self.spawn_git_refresh(tid, cwd);
+            if let Some(index) = self.tabs.iter().position(|tab| tab.session.id == sid) {
+                self.select_tab(index);
+                return;
             }
+            match self.store.load_session(&sid) {
+                Ok(Some(sess)) => {
+                    let tid = sess.id.clone();
+                    let cwd = sess.cwd.clone();
+                    self.tabs.push(SessionTab::new(sess));
+                    self.select_tab(self.tabs.len() - 1);
+                    self.spawn_git_refresh(tid.clone(), cwd.clone());
+                    self.spawn_file_index(tid, cwd);
+                }
+                Ok(None) => self.notice = Some("Saved session no longer exists".into()),
+                Err(error) => self.notice = Some(format!("Failed to load session: {error}")),
+            }
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.overlay.is_none() && self.focus == FocusPane::Input {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            self.input.insert_str(self.cursor, &text);
+            self.cursor += text.len();
+            self.refresh_completions();
         }
     }
 
@@ -875,10 +921,11 @@ impl App {
             if valid_start {
                 let query = &before[at_pos + 1..];
                 if !query.contains(char::is_whitespace) {
-                    self.completions = fuzzy_match_files(&self.workspace_files, query, 8)
-                        .into_iter()
-                        .map(|f| format!("@{f}"))
-                        .collect();
+                    self.completions =
+                        fuzzy_match_files(&self.active_tab_ref().workspace_files, query, 8)
+                            .into_iter()
+                            .map(|f| format!("@{f}"))
+                            .collect();
                 }
             }
         }
@@ -912,6 +959,9 @@ impl App {
         if prompt.is_empty() {
             return;
         }
+        if !prompt.starts_with('/') && !self.send_prompt(prompt.clone()) {
+            return;
+        }
         self.input.clear();
         self.cursor = 0;
         self.completions.clear();
@@ -920,16 +970,17 @@ impl App {
 
         if prompt.starts_with('/') {
             self.execute_slash_command(&prompt);
-            return;
         }
-
-        self.send_prompt(prompt);
     }
 
-    fn send_prompt(&mut self, prompt: String) {
-        if self.active_tab_ref().session.status == SessionStatus::Running {
+    fn send_prompt(&mut self, prompt: String) -> bool {
+        if self.active_tab_ref().running.is_some() {
             self.notice = Some("Agent is busy — press Esc to cancel first".into());
-            return;
+            return false;
+        }
+        if self.active_tab_ref().worktree_pending {
+            self.notice = Some("Wait for the worktree to finish being created".into());
+            return false;
         }
 
         let agent_id = self.active_tab_ref().session.agent_id.clone();
@@ -937,7 +988,7 @@ impl App {
             self.active_tab_mut()
                 .session
                 .push_system_message(format!("Unknown agent '{agent_id}'. Use /agent to switch."));
-            return;
+            return false;
         };
 
         if !adapter.info().available {
@@ -946,7 +997,7 @@ impl App {
                 adapter.id(),
                 adapter.info().binary_path.display()
             ));
-            return;
+            return false;
         }
 
         let override_cfg = self.config.agent_overrides.get(&agent_id).cloned();
@@ -974,17 +1025,31 @@ impl App {
         tab.running = Some(adapter.spawn_turn(req));
         tab.turn_started_at = Some(Instant::now());
         let _ = self.store.save_session(&self.tabs[self.active_tab].session);
+        true
     }
 
     fn cancel_active_turn(&mut self) {
-        let tab = self.active_tab_mut();
+        let tab = &mut self.tabs[self.active_tab];
         if let Some(running) = &mut tab.running {
             running.cancel();
         }
         tab.running = None;
         tab.turn_started_at = None;
         tab.session.status = SessionStatus::Idle;
-        self.notice = Some("Cancelled active turn".into());
+        if tab.session.messages.last().is_some_and(|message| {
+            message.role == crate::core::session::Role::Assistant
+                && message.content.is_empty()
+                && message.thinking.is_empty()
+                && message.tool_calls.is_empty()
+        }) {
+            tab.session.messages.pop();
+        }
+        tab.session.push_system_message("Turn cancelled by user");
+        if let Err(error) = self.store.save_session(&tab.session) {
+            self.notice = Some(format!("Failed to save cancelled turn: {error}"));
+        } else {
+            self.notice = Some("Cancelled active turn".into());
+        }
     }
 
     fn execute_slash_command(&mut self, raw: &str) {
@@ -1038,10 +1103,17 @@ impl App {
                     .active_tab_ref()
                     .session
                     .build_handoff_context(git_summary.as_deref());
-                self.new_tab(Some(arg.to_string()));
-                self.send_prompt(ctx);
+                if self.new_tab(Some(arg.to_string())) {
+                    self.send_prompt(ctx);
+                }
             }
             "/worktree" | "/wt" => {
+                if self.active_tab_ref().running.is_some() || self.active_tab_ref().worktree_pending
+                {
+                    self.notice =
+                        Some("Wait for the active turn or worktree operation to finish".into());
+                    return;
+                }
                 if arg.is_empty() {
                     self.active_tab_mut()
                         .session
@@ -1052,6 +1124,7 @@ impl App {
                 let cwd = self.active_tab_ref().session.cwd.clone();
                 let name = arg.to_string();
                 let tx = self.bg_tx.clone();
+                self.active_tab_mut().worktree_pending = true;
                 self.notice = Some(format!("Creating worktree '{name}'..."));
                 tokio::spawn(async move {
                     match create_worktree(&cwd, &name).await {
@@ -1063,7 +1136,10 @@ impl App {
                             });
                         }
                         Err(e) => {
-                            let _ = tx.send(BgMessage::WorktreeError(e.to_string()));
+                            let _ = tx.send(BgMessage::WorktreeError {
+                                tab_id,
+                                error: e.to_string(),
+                            });
                         }
                     }
                 });
@@ -1076,13 +1152,15 @@ impl App {
                     self.spawn_git_refresh(tid, cwd);
                 }
             }
-            "/resume" => {
-                let sessions = self.store.list_sessions(30).unwrap_or_default();
-                self.overlay = Some(Overlay::SessionPicker {
-                    sessions,
-                    selected: 0,
-                });
-            }
+            "/resume" => match self.store.list_sessions(30) {
+                Ok(sessions) => {
+                    self.overlay = Some(Overlay::SessionPicker {
+                        sessions,
+                        selected: 0,
+                    });
+                }
+                Err(error) => self.notice = Some(format!("Failed to list sessions: {error}")),
+            },
             "/mode" => {
                 if let Some(m) = PermissionMode::parse(arg) {
                     self.active_tab_mut().session.mode = m;
@@ -1094,6 +1172,10 @@ impl App {
                 }
             }
             "/clear" => {
+                if self.active_tab_ref().running.is_some() {
+                    self.notice = Some("Cancel the active turn before clearing it".into());
+                    return;
+                }
                 let tab = self.active_tab_mut();
                 tab.session.messages.clear();
                 tab.session.native_session_id = None;
@@ -1135,6 +1217,10 @@ impl App {
     }
 
     fn switch_agent(&mut self, agent_id: &str) {
+        if self.active_tab_ref().running.is_some() {
+            self.notice = Some("Cancel the active turn before switching agents".into());
+            return;
+        }
         let Some(adapter) = self.registry.get(agent_id) else {
             self.notice = Some(format!("Agent '{agent_id}' not found"));
             return;
@@ -1157,18 +1243,45 @@ impl App {
         self.notice = Some(format!("Active agent: {}", adapter.name()));
     }
 
-    fn new_tab(&mut self, agent_override: Option<String>) {
+    fn select_tab(&mut self, index: usize) {
+        if index == self.active_tab {
+            return;
+        }
+        self.tabs[self.active_tab].draft = std::mem::take(&mut self.input);
+        self.tabs[self.active_tab].draft_cursor = self.cursor;
+        self.active_tab = index;
+        self.input = std::mem::take(&mut self.tabs[index].draft);
+        self.cursor = self.tabs[index].draft_cursor;
+        self.history_idx = None;
+        self.refresh_completions();
+    }
+
+    fn new_tab(&mut self, agent_override: Option<String>) -> bool {
         let cwd = self.active_tab_ref().session.cwd.clone();
         let mode = self.active_tab_ref().session.mode;
-        let agent_id = agent_override
-            .filter(|id| self.registry.get(id).is_some_and(|a| a.info().available))
-            .unwrap_or_else(|| self.active_tab_ref().session.agent_id.clone());
+        let agent_id = match agent_override {
+            Some(id) => match self.registry.get(&id) {
+                Some(adapter) if adapter.info().available => adapter.id().to_string(),
+                _ => {
+                    self.notice = Some(format!("Agent '{id}' is not available"));
+                    return false;
+                }
+            },
+            None => self.active_tab_ref().session.agent_id.clone(),
+        };
 
-        let sess = Session::new(agent_id, None, mode, cwd.clone());
+        let sess = Session::new(
+            agent_id,
+            self.config.default_model.clone(),
+            mode,
+            cwd.clone(),
+        );
         let tid = sess.id.clone();
         self.tabs.push(SessionTab::new(sess));
-        self.active_tab = self.tabs.len() - 1;
-        self.spawn_git_refresh(tid, cwd);
+        self.select_tab(self.tabs.len() - 1);
+        self.spawn_git_refresh(tid.clone(), cwd.clone());
+        self.spawn_file_index(tid, cwd);
+        true
     }
 
     fn close_active_tab(&mut self) {
@@ -1179,10 +1292,19 @@ impl App {
         if let Some(running) = &mut self.tabs[self.active_tab].running {
             running.cancel();
         }
-        self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
+        if let Err(error) = self.store.save_session(&self.tabs[self.active_tab].session) {
+            self.notice = Some(format!("Failed to save closed session: {error}"));
+            return;
         }
+        let closed = self.active_tab;
+        let next = if closed + 1 < self.tabs.len() {
+            closed + 1
+        } else {
+            closed - 1
+        };
+        self.select_tab(next);
+        self.tabs.remove(closed);
+        self.active_tab = next.min(closed);
     }
 
     fn open_command_palette(&mut self) {

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
@@ -53,12 +53,34 @@ impl Store {
                 native_session_id TEXT,
                 messages_json TEXT NOT NULL,
                 usage_json TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
             ",
         )?;
+
+        let has_message_count = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(sessions)")?;
+            let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "message_count" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_message_count {
+            self.conn.execute_batch(
+                "
+                ALTER TABLE sessions ADD COLUMN message_count INTEGER NOT NULL DEFAULT 0;
+                UPDATE sessions SET message_count = json_array_length(messages_json);
+                ",
+            )?;
+        }
         Ok(())
     }
 
@@ -69,8 +91,8 @@ impl Store {
             "
             INSERT INTO sessions (
                 id, title, agent_id, model, mode, cwd, worktree_branch,
-                native_session_id, messages_json, usage_json, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                native_session_id, messages_json, usage_json, message_count, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 agent_id = excluded.agent_id,
@@ -81,6 +103,7 @@ impl Store {
                 native_session_id = excluded.native_session_id,
                 messages_json = excluded.messages_json,
                 usage_json = excluded.usage_json,
+                message_count = excluded.message_count,
                 updated_at = excluded.updated_at
             ",
             params![
@@ -94,6 +117,7 @@ impl Store {
                 session.native_session_id,
                 messages_json,
                 usage_json,
+                session.messages.len() as i64,
                 session.created_at.to_rfc3339(),
                 session.updated_at.to_rfc3339(),
             ],
@@ -122,13 +146,23 @@ impl Store {
             let created_str: String = row.get(10)?;
             let updated_str: String = row.get(11)?;
 
-            let messages: Vec<Message> = serde_json::from_str(&messages_json).unwrap_or_default();
-            let usage: TokenUsage = serde_json::from_str(&usage_json).unwrap_or_default();
+            let mut messages: Vec<Message> = serde_json::from_str(&messages_json)
+                .with_context(|| format!("failed to decode messages for session {id_or_prefix}"))?;
+            let agent_id: String = row.get(2)?;
+            for message in &mut messages {
+                if message.role == crate::core::session::Role::Assistant
+                    && message.agent_id.is_none()
+                {
+                    message.agent_id = Some(agent_id.clone());
+                }
+            }
+            let usage: TokenUsage = serde_json::from_str(&usage_json)
+                .with_context(|| format!("failed to decode usage for session {id_or_prefix}"))?;
 
             Ok(Some(Session {
                 id: row.get(0)?,
                 title: row.get(1)?,
-                agent_id: row.get(2)?,
+                agent_id,
                 model: row.get(3)?,
                 mode: PermissionMode::parse(&mode_str).unwrap_or_default(),
                 cwd: PathBuf::from(cwd_str),
@@ -138,10 +172,10 @@ impl Store {
                 usage,
                 created_at: DateTime::parse_from_rfc3339(&created_str)
                     .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                    .context("invalid session creation timestamp")?,
                 updated_at: DateTime::parse_from_rfc3339(&updated_str)
                     .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                    .context("invalid session update timestamp")?,
                 status: SessionStatus::Idle,
                 last_error: None,
             }))
@@ -153,24 +187,29 @@ impl Store {
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>> {
         let mut stmt = self.conn.prepare(
             "
-            SELECT id, title, agent_id, messages_json, updated_at
+            SELECT id, title, agent_id, message_count, updated_at
             FROM sessions
             ORDER BY updated_at DESC
             LIMIT ?1
             ",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
-            let messages_json: String = row.get(3)?;
             let updated_str: String = row.get(4)?;
-            let msgs: Vec<Message> = serde_json::from_str(&messages_json).unwrap_or_default();
+            let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+                .map(|d| d.with_timezone(&Utc))
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
             Ok(SessionSummary {
                 id: row.get(0)?,
                 title: row.get(1)?,
                 agent_id: row.get(2)?,
-                message_count: msgs.len(),
-                updated_at: DateTime::parse_from_rfc3339(&updated_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                message_count: row.get::<_, i64>(3)?.max(0) as usize,
+                updated_at,
             })
         })?;
         let mut out = Vec::new();
@@ -234,5 +273,29 @@ mod tests {
 
         store.delete_session(&session.id).unwrap();
         assert!(store.list_sessions(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn summaries_use_stored_counts_and_corrupt_transcripts_are_not_silently_replaced() {
+        let store = Store::open_in_memory().unwrap();
+        let mut session = Session::new(
+            "claude",
+            None,
+            PermissionMode::Auto,
+            PathBuf::from("/tmp/repo"),
+        );
+        session.push_user_message("hello");
+        store.save_session(&session).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET messages_json = 'not json' WHERE id = ?1",
+                params![session.id],
+            )
+            .unwrap();
+
+        let summaries = store.list_sessions(10).unwrap();
+        assert_eq!(summaries[0].message_count, 2);
+        assert!(store.load_session(&session.id).is_err());
     }
 }

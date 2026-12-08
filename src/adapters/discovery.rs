@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
@@ -158,10 +158,8 @@ fn build_builtin(id: &str, info: AgentInfo) -> Arc<dyn AgentAdapter> {
 }
 
 fn find_binary(override_bin: Option<&str>, candidates: &[&str]) -> Option<PathBuf> {
-    if let Some(bin) = override_bin
-        && let Ok(p) = which::which(bin)
-    {
-        return Some(p);
+    if let Some(bin) = override_bin {
+        return which::which(bin).ok();
     }
     for cand in candidates {
         if let Ok(p) = which::which(cand) {
@@ -171,8 +169,11 @@ fn find_binary(override_bin: Option<&str>, candidates: &[&str]) -> Option<PathBu
     None
 }
 
-async fn probe_version(path: &PathBuf) -> Option<String> {
-    let fut = Command::new(path).arg("--version").output();
+async fn probe_version(path: &Path) -> Option<String> {
+    let fut = Command::new(path)
+        .arg("--version")
+        .kill_on_drop(true)
+        .output();
     let output = tokio::time::timeout(Duration::from_millis(1200), fut)
         .await
         .ok()?

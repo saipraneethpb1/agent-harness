@@ -174,7 +174,7 @@ async fn run_and_parse<F>(binary: &Path, args: &[&str], parser: F) -> Vec<ModelO
 where
     F: Fn(&str) -> Vec<ModelOption>,
 {
-    let fut = Command::new(binary).args(args).output();
+    let fut = Command::new(binary).args(args).kill_on_drop(true).output();
     let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(6), fut).await else {
         return Vec::new();
     };

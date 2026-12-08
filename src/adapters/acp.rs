@@ -6,7 +6,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::adapters::{AgentAdapter, AgentInfo, RunningTurn, TurnRequest, summarize_json_input};
-use crate::core::event::AgentEvent;
+use crate::core::event::{AgentEvent, PermissionMode};
 
 pub struct AcpAdapter {
     info: AgentInfo,
@@ -44,6 +44,8 @@ impl AgentAdapter for AcpAdapter {
         env.extend(req.env);
         let cwd = req.cwd;
         let prompt = req.prompt;
+        let native_session_id = req.native_session_id;
+        let mode = req.mode;
 
         tokio::spawn(async move {
             let mut cmd = Command::new(&binary);
@@ -100,15 +102,28 @@ impl AgentAdapter for AcpAdapter {
                 return;
             }
 
-            let new_sess_req = json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "cwd": cwd.to_string_lossy(),
-                    "mcpServers": []
-                }
-            });
+            let new_sess_req = if let Some(session_id) = native_session_id.as_deref() {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/load",
+                    "params": {
+                        "sessionId": session_id,
+                        "cwd": cwd.to_string_lossy(),
+                        "mcpServers": []
+                    }
+                })
+            } else {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": cwd.to_string_lossy(),
+                        "mcpServers": []
+                    }
+                })
+            };
 
             let mut line = String::new();
             let mut session_id: Option<String> = None;
@@ -134,13 +149,29 @@ impl AgentAdapter for AcpAdapter {
                                     continue;
                                 };
 
-                                if msg.get("id").and_then(|v| v.as_i64()) == Some(1) {
-                                    let _ = write_jsonrpc(&mut stdin, &new_sess_req).await;
+                                if is_response(&msg, 1) {
+                                    if let Some(error) = msg.get("error") {
+                                        let _ = tx.send(AgentEvent::Error(format!("ACP initialize failed: {error}"))).await;
+                                        break;
+                                    }
+                                    if let Err(error) = write_jsonrpc(&mut stdin, &new_sess_req).await {
+                                        let _ = tx.send(AgentEvent::Error(format!("ACP session request write failed: {error}"))).await;
+                                        break;
+                                    }
                                     continue;
                                 }
 
-                                if msg.get("id").and_then(|v| v.as_i64()) == Some(2) && !prompt_sent {
-                                    if let Some(sid) = msg.get("result").and_then(|r| r.get("sessionId")).and_then(|v| v.as_str()) {
+                                if is_response(&msg, 2) && !prompt_sent {
+                                    if let Some(error) = msg.get("error") {
+                                        let _ = tx.send(AgentEvent::Error(format!("ACP session request failed: {error}"))).await;
+                                        break;
+                                    }
+                                    let sid = msg
+                                        .get("result")
+                                        .and_then(|r| r.get("sessionId"))
+                                        .and_then(|v| v.as_str())
+                                        .or(native_session_id.as_deref());
+                                    if let Some(sid) = sid {
                                         session_id = Some(sid.to_string());
                                         let _ = tx.send(AgentEvent::SessionInit {
                                             native_session_id: sid.to_string(),
@@ -155,17 +186,31 @@ impl AgentAdapter for AcpAdapter {
                                                 "prompt": [{"type": "text", "text": prompt}]
                                             }
                                         });
-                                        let _ = write_jsonrpc(&mut stdin, &prompt_req).await;
+                                        if let Err(error) = write_jsonrpc(&mut stdin, &prompt_req).await {
+                                            let _ = tx.send(AgentEvent::Error(format!("ACP prompt write failed: {error}"))).await;
+                                            break;
+                                        }
                                         prompt_sent = true;
+                                    } else {
+                                        let _ = tx.send(AgentEvent::Error("ACP session response did not include a session ID".into())).await;
+                                        break;
                                     }
                                     continue;
                                 }
 
-                                if msg.get("id").and_then(|v| v.as_i64()) == Some(3) {
+                                if is_response(&msg, 3) {
                                     if let Some(err) = msg.get("error") {
-                                        let _ = tx.send(AgentEvent::Error(err.to_string())).await;
+                                        let _ = tx.send(AgentEvent::Error(format!("ACP prompt failed: {err}"))).await;
                                     }
                                     break;
+                                }
+
+                                if let Some(response) = permission_response(&msg, mode) {
+                                    if let Err(error) = write_jsonrpc(&mut stdin, &response).await {
+                                        let _ = tx.send(AgentEvent::Error(format!("ACP permission response write failed: {error}"))).await;
+                                        break;
+                                    }
+                                    continue;
                                 }
 
                                 if session_id.is_some() {
@@ -194,6 +239,41 @@ impl AgentAdapter for AcpAdapter {
 
         RunningTurn::new(rx, cancel_tx)
     }
+}
+
+fn is_response(msg: &Value, id: i64) -> bool {
+    msg.get("id").and_then(|value| value.as_i64()) == Some(id)
+        && msg.get("method").is_none()
+        && (msg.get("result").is_some() || msg.get("error").is_some())
+}
+
+fn permission_response(msg: &Value, mode: PermissionMode) -> Option<Value> {
+    if msg.get("method").and_then(|value| value.as_str()) != Some("session/request_permission") {
+        return None;
+    }
+    let id = msg.get("id")?.clone();
+    let options = msg.get("params")?.get("options")?.as_array()?;
+    let preferred_kinds: &[&str] = match mode {
+        PermissionMode::Auto | PermissionMode::AcceptEdits => &["allow_once", "allow_always"],
+        PermissionMode::Plan | PermissionMode::Default => &["reject_once", "reject_always"],
+    };
+    let option_id = preferred_kinds.iter().find_map(|kind| {
+        options
+            .iter()
+            .find(|option| option.get("kind").and_then(|value| value.as_str()) == Some(*kind))?
+            .get("optionId")?
+            .as_str()
+    });
+    let outcome = if let Some(option_id) = option_id {
+        json!({"outcome": "selected", "optionId": option_id})
+    } else {
+        json!({"outcome": "cancelled"})
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {"outcome": outcome}
+    }))
 }
 
 async fn write_jsonrpc(stdin: &mut tokio::process::ChildStdin, val: &Value) -> std::io::Result<()> {
@@ -255,15 +335,20 @@ pub fn parse_acp_notification(msg: &Value) -> Vec<AgentEvent> {
                 .unwrap_or("acp_tool")
                 .to_string();
             let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if status == "completed" || status == "failed" {
+            if status == "completed" || status == "failed" || status == "cancelled" {
                 let output = update
                     .get("rawOutput")
-                    .map(|v| v.to_string())
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| value.to_string())
+                    })
                     .unwrap_or_default();
                 vec![AgentEvent::ToolEnd {
                     id,
                     output,
-                    is_error: status == "failed",
+                    is_error: status != "completed",
                 }]
             } else if let Some(chunk) = update.get("rawOutput").and_then(|v| v.as_str()) {
                 vec![AgentEvent::ToolUpdate {
@@ -296,5 +381,45 @@ mod tests {
         });
         let evs = parse_acp_notification(&msg);
         assert!(matches!(&evs[0], AgentEvent::TextDelta(t) if t == "ACP works"));
+    }
+
+    #[test]
+    fn distinguishes_responses_from_server_requests() {
+        assert!(is_response(&json!({"id": 1, "result": {}}), 1));
+        assert!(!is_response(
+            &json!({"id": 1, "method": "session/request_permission", "params": {}}),
+            1
+        ));
+    }
+
+    #[test]
+    fn answers_permission_requests_according_to_mode() {
+        let request = json!({
+            "id": "request-1",
+            "method": "session/request_permission",
+            "params": {"options": [
+                {"optionId": "deny", "kind": "reject_once"},
+                {"optionId": "allow", "kind": "allow_once"}
+            ]}
+        });
+        let auto = permission_response(&request, PermissionMode::Auto).unwrap();
+        assert_eq!(auto["result"]["outcome"]["optionId"], "allow");
+        let plan = permission_response(&request, PermissionMode::Plan).unwrap();
+        assert_eq!(plan["result"]["outcome"]["optionId"], "deny");
+    }
+
+    #[test]
+    fn completed_string_tool_output_is_not_json_quoted() {
+        let msg = json!({
+            "method": "session/update",
+            "params": {"update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tool-1",
+                "status": "completed",
+                "rawOutput": "done"
+            }}
+        });
+        let events = parse_acp_notification(&msg);
+        assert!(matches!(&events[0], AgentEvent::ToolEnd { output, .. } if output == "done"));
     }
 }
